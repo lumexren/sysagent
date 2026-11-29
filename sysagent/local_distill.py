@@ -769,6 +769,7 @@ class _LocalDistillMixin:
         """AST-scan SysAgent's own Python modules and refresh self-codebase training samples."""
         import ast
         import hashlib
+        import sys
         from . import local_mind as _lm
 
         pkg_dir = Path(__file__).resolve().parent
@@ -776,25 +777,64 @@ class _LocalDistillMixin:
         sig_parts = [f"{p.name}:{p.stat().st_mtime_ns}:{p.stat().st_size}" for p in py_files if p.is_file()]
         cb_hash = hashlib.sha256("|".join(sig_parts).encode("utf-8")).hexdigest()[:16]
         if not force and self.weights.get("codebase_train_hash") == cb_hash:
-            return {"status": "up_to_date", "modules": len(py_files), "samples": 0}
+            return {
+                "status": "up_to_date",
+                "modules": len(py_files),
+                "samples": 0,
+                "external_deps": list(self.weights.get("codebase_external_deps") or []),
+            }
 
+        stdlib_mods = getattr(sys, "stdlib_module_names", set())
         new_records: list[dict[str, Any]] = []
+        external_deps: set[str] = set()
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
         for mod_path in py_files:
             try:
                 tree = ast.parse(mod_path.read_text(encoding="utf-8"))
             except Exception:
                 continue
             doc = (ast.get_docstring(tree) or "").splitlines()[0].strip() if ast.get_docstring(tree) else ""
-            syms = [
-                node.name
-                for node in tree.body
-                if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
-                and not node.name.startswith("_")
-            ][:8]
-            sym_txt = ", ".join(syms) if syms else "internal helpers"
+
+            syms: list[str] = []
+            internal_deps: list[str] = []
+            mod_ext_deps: list[str] = []
+            for node in tree.body:
+                if isinstance(node, ast.ClassDef) and not node.name.startswith("_"):
+                    methods = [
+                        sub.name
+                        for sub in node.body
+                        if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef))
+                        and not sub.name.startswith("_")
+                    ][:4]
+                    syms.append(f"{node.name}({', '.join(methods)})" if methods else node.name)
+                elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and not node.name.startswith("_"):
+                    syms.append(node.name)
+                elif isinstance(node, ast.Import):
+                    for alias in node.names:
+                        top = alias.name.split(".")[0]
+                        if top and top != "sysagent" and top not in stdlib_mods:
+                            external_deps.add(top)
+                            if top not in mod_ext_deps:
+                                mod_ext_deps.append(top)
+                elif isinstance(node, ast.ImportFrom):
+                    if node.level and node.module:
+                        if node.module not in internal_deps:
+                            internal_deps.append(node.module)
+                    elif node.module:
+                        top = node.module.split(".")[0]
+                        if top and top != "sysagent" and top not in stdlib_mods:
+                            external_deps.add(top)
+                            if top not in mod_ext_deps:
+                                mod_ext_deps.append(top)
+
+            sym_txt = ", ".join(syms[:8]) if syms else "internal helpers"
+            deps = mod_ext_deps[:4] + [f".{m}" for m in internal_deps[:4]]
             stem = mod_path.stem
-            reply = f"{mod_path.name} ({mod_path}): {doc or stem} Key symbols: {sym_txt}."
+            reply = (
+                f"{mod_path.name} ({mod_path}): {doc or stem}. "
+                f"Symbols: {sym_txt}. Uses: {', '.join(deps[:6]) or 'stdlib'}."
+            )
             new_records.append(
                 {
                     "ts": ts,
@@ -823,14 +863,176 @@ class _LocalDistillMixin:
             kept_lines.append(json.dumps(rec, ensure_ascii=False))
         _lm.DISTILLED_FILE.write_text("\n".join(kept_lines) + "\n", encoding="utf-8")
 
+        sorted_ext = sorted(external_deps)
         self.weights["codebase_train_hash"] = cb_hash
+        self.weights["codebase_external_deps"] = sorted_ext
         status = self.train()  # type: ignore[attr-defined]
         self.weights["codebase_train_hash"] = cb_hash
+        self.weights["codebase_external_deps"] = sorted_ext
         _lm._save_weights_file(self.weights)
         return {
             "status": "ok",
             "modules": len(py_files),
             "samples": len(new_records),
             "codebase_hash": cb_hash,
+            "external_deps": sorted_ext,
             "model_status": status,
         }
+
+    def research_codebase_concepts(
+        self,
+        topic: str | None = None,
+        max_topics: int = 2,
+        max_fetch: int = 1,
+    ) -> dict[str, Any]:
+        """Autonomously search the web to understand libraries/concepts used in SysAgent's codebase."""
+        from . import local_mind as _lm
+        from .tools import execute_tool
+
+        explicit = str(topic or "").strip()
+        if explicit:
+            candidates = [explicit]
+        else:
+            candidates = list(self.weights.get("codebase_external_deps") or [])
+            if not candidates:
+                cb = self.train_on_own_codebase(force=False)
+                candidates = list(cb.get("external_deps") or [])
+
+        researched_map: dict[str, str] = {}
+        if self.storage is not None:  # type: ignore[attr-defined]
+            try:
+                raw_map = self.storage.get_memory("researched_codebase_topics")  # type: ignore[attr-defined]
+                if raw_map:
+                    parsed = json.loads(raw_map)
+                    if isinstance(parsed, dict):
+                        researched_map = {str(k): str(v) for k, v in parsed.items()}
+            except Exception:
+                researched_map = {}
+
+        cutoff_ts = datetime.now().timestamp() - (14 * 86400)
+        selected: list[str] = []
+        limit_topics = max(1, min(5, int(max_topics)))
+        for cand in candidates:
+            c = str(cand).strip()
+            if not c:
+                continue
+            if not explicit and c in researched_map:
+                try:
+                    if datetime.fromisoformat(researched_map[c]).timestamp() > cutoff_ts:
+                        continue
+                except Exception:
+                    continue
+            selected.append(c)
+            if len(selected) >= limit_topics:
+                break
+
+        if not selected:
+            return {"status": "up_to_date", "researched": [], "count": 0}
+
+        researched_items: list[dict[str, Any]] = []
+        ts_now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        ts_iso = datetime.now().isoformat(timespec="seconds")
+
+        for t in selected:
+            query = f"python {t} official documentation best practices"
+            try:
+                raw_search = execute_tool(
+                    "web_search",
+                    {"query": query, "max_results": 3},
+                    storage=self.storage,  # type: ignore[attr-defined]
+                )
+                search_data = json.loads(raw_search) if isinstance(raw_search, str) else {}
+            except Exception:
+                search_data = {}
+
+            results = list(search_data.get("results") or []) if isinstance(search_data, dict) else []
+            titles = [str(r.get("title") or "").strip() for r in results if isinstance(r, dict) and r.get("title")]
+            top_urls = [str(r.get("url") or "").strip() for r in results if isinstance(r, dict) and r.get("url")]
+
+            excerpt = ""
+            primary_url = top_urls[0] if top_urls else ""
+            for url in top_urls[: max(0, int(max_fetch))]:
+                try:
+                    raw_fetch = execute_tool(
+                        "fetch_url",
+                        {"url": url, "max_chars": 2200},
+                        storage=self.storage,  # type: ignore[attr-defined]
+                    )
+                    if isinstance(raw_fetch, str) and raw_fetch.strip().startswith("{"):
+                        fobj = json.loads(raw_fetch)
+                        excerpt = str(fobj.get("content") or fobj.get("text") or "").strip()
+                    elif isinstance(raw_fetch, str):
+                        excerpt = raw_fetch.strip()
+                    if excerpt:
+                        primary_url = url
+                        break
+                except Exception:
+                    continue
+
+            summary = ""
+            if os.environ.get("SYSAGENT_TESTING") != "1" and (titles or excerpt):
+                try:
+                    if _lm.find_gguf_model("reasoning", strict=True):
+                        prompt = (
+                            f"Summarize key Python engineering takeaways for `{t}` (used in SysAgent codebase) "
+                            f"in 2 concise sentences.\nTitles: {'; '.join(titles[:3])}\nExcerpt: {excerpt[:1200]}"
+                        )
+                        distilled = self.run_gguf_inference(  # type: ignore[attr-defined]
+                            prompt, preferred_role="reasoning", max_tokens=160
+                        )
+                        if distilled and len(distilled.strip()) >= 20:
+                            summary = distilled.strip()[:420]
+                except Exception:
+                    summary = ""
+
+            if not summary:
+                parts: list[str] = []
+                if titles:
+                    parts.append("; ".join(titles[:2]))
+                if excerpt:
+                    parts.append(" ".join(excerpt.split())[:220])
+                if primary_url:
+                    parts.append(f"Source: {primary_url}")
+                summary = f"{t}: " + (" | ".join(parts) if parts else "No web results returned.")
+
+            summary = summary[:420]
+            if self.storage is not None:  # type: ignore[attr-defined]
+                try:
+                    self.storage.add_lesson("codebase_web_research", f"codebase:{t}", summary[:360])  # type: ignore[attr-defined]
+                    self.storage.set_memory(f"codebase_concept:{t}", summary[:500])  # type: ignore[attr-defined]
+                    researched_map[t] = ts_iso
+                    self.storage.set_memory("researched_codebase_topics", json.dumps(researched_map))  # type: ignore[attr-defined]
+                except Exception:
+                    pass
+
+            rec = {
+                "ts": ts_now,
+                "user": f"how does {t} work in sysagent codebase",
+                "tool_calls": [{"name": "web_search", "arguments": {"query": query}}],
+                "reply": summary,
+                "role": "coding",
+                "source": "self_codebase_research",
+            }
+            try:
+                _lm.DISTILLED_FILE.parent.mkdir(parents=True, exist_ok=True)
+                with _lm.DISTILLED_FILE.open("a", encoding="utf-8") as f:
+                    f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            except Exception:
+                pass
+
+            researched_items.append({"topic": t, "url": primary_url, "summary": summary})
+
+        if researched_items:
+            try:
+                self.train()  # type: ignore[attr-defined]
+            except Exception:
+                pass
+            if self.storage is not None:  # type: ignore[attr-defined]
+                try:
+                    from .neural import NeuralEngine
+
+                    NeuralEngine(self.storage).sync_associative_memory()  # type: ignore[attr-defined]
+                except Exception:
+                    pass
+
+        return {"status": "ok", "researched": researched_items, "count": len(researched_items)}

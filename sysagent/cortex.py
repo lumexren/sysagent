@@ -39,6 +39,8 @@ class NeuralBrainCortex:
         self.last_heal: dict[str, Any] | None = None
         self.last_dream: dict[str, Any] | None = None
         self.last_monologue: dict[str, Any] | None = None
+        self._last_research_ts: float = 0.0
+        self.last_research: dict[str, Any] = {}
         self.last_flow: dict[str, Any] = {
             "mode": "normal",
             "suppress_low_priority": False,
@@ -413,11 +415,17 @@ class NeuralBrainCortex:
         except Exception:
             pass
         codebase_trained = 0
+        codebase_researched = 0
         try:
             from .local_mind import LocalMind
 
             cb_res = LocalMind(self.storage).train_on_own_codebase(force=False)
             codebase_trained = int(cb_res.get("samples", 0) or 0)
+        except Exception:
+            pass
+        try:
+            res_web = self.research_codebase_cycle(force=False, max_topics=1)
+            codebase_researched = int(res_web.get("count", 0) or 0)
         except Exception:
             pass
 
@@ -445,6 +453,7 @@ class NeuralBrainCortex:
             "pruned_thoughts": pruned_thoughts,
             "pruned_codebase_memories": pruned_code_mems,
             "codebase_trained_samples": codebase_trained,
+            "codebase_researched": codebase_researched,
             "episodic_projects": episodic_projects,
             "thought_summary": dict(decision_counts),
             "synapses": synapses,
@@ -678,6 +687,36 @@ class NeuralBrainCortex:
         self.last_monologue = summary
         return summary
 
+    def research_codebase_cycle(
+        self,
+        force: bool = False,
+        topic: str | None = None,
+        max_topics: int = 2,
+    ) -> dict[str, Any]:
+        """Autonomously search the web for libraries/concepts used in SysAgent's codebase."""
+        now = time.monotonic()
+        if not force:
+            if os.environ.get("SYSAGENT_TESTING") == "1":
+                return {"status": "skipped", "reason": "testing"}
+            if (now - self._last_research_ts) < 21600.0:
+                return {"status": "cooldown", "last_research": self.last_research}
+            if not self.last_flow.get("allow_heavy_background", True):
+                return {"status": "deferred", "reason": self.last_flow.get("mode", "focus")}
+
+        from .local_mind import LocalMind
+
+        res = LocalMind(self.storage).research_codebase_concepts(topic=topic, max_topics=max_topics)
+        self._last_research_ts = now
+        self.last_research = res
+        if int(res.get("count", 0) or 0) > 0:
+            topics_txt = ", ".join(str(x.get("topic") or "") for x in (res.get("researched") or []))
+            self.storage.add_brain_thought(
+                "research",
+                85,
+                f"Codebase web research completed ({res['count']}): {topics_txt[:160]}",
+            )
+        return res
+
     def tick(self) -> dict[str, Any]:
         """Run one lightweight Cortex cycle (Flow -> Predictive Healer -> Dream -> Monologue -> Habit Copilot)."""
         flow = self.evaluate_flow_state()
@@ -699,6 +738,7 @@ class NeuralBrainCortex:
             "last_heal": self.last_heal,
             "last_dream": self.last_dream,
             "last_monologue": self.last_monologue,
+            "last_research": self.last_research,
             "hypotheses": self._load_hypotheses(),
             "habit_suggestions": self.suggest_habit_automations(notify=False),
         }

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 import unittest
@@ -11,6 +12,7 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
+import sysagent.local_mind as lm
 import sysagent.server as srv
 from sysagent.config import Settings
 from sysagent.cortex import NeuralBrainCortex
@@ -113,6 +115,98 @@ class CognitiveLoopTests(unittest.TestCase):
                 self.assertEqual(r_th.status_code, 200)
                 self.assertEqual(r_th.json()["status"], "ok")
             finally:
+                srv.storage = orig_storage
+                srv.brain.storage = orig_brain_storage
+                srv.brain.cortex.storage = orig_cortex_storage
+                db.close()
+
+    def test_codebase_ast_external_deps_and_web_research_loop(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db = Storage(root / "research.db")
+            orig_ds, orig_m, orig_w, orig_df, orig_l = (
+                lm.DATASET_DIR,
+                lm.MODELS_DIR,
+                lm.WEIGHTS_FILE,
+                lm.DISTILLED_FILE,
+                lm.LORA_TRAIN_FILE,
+            )
+            orig_storage = srv.storage
+            orig_brain_storage = srv.brain.storage
+            orig_cortex_storage = srv.brain.cortex.storage
+            try:
+                lm.DATASET_DIR = root / "dataset"
+                lm.MODELS_DIR = root / "models"
+                lm.WEIGHTS_FILE = lm.MODELS_DIR / "local_mind_weights.json"
+                lm.DISTILLED_FILE = lm.DATASET_DIR / "distilled_turns.jsonl"
+                lm.LORA_TRAIN_FILE = lm.DATASET_DIR / "lora_chatml.txt"
+                srv.storage = db
+                srv.brain.storage = db
+                srv.brain.cortex.storage = db
+
+                mind = lm.LocalMind(storage=db)
+                cb = mind.train_on_own_codebase(force=True)
+                self.assertEqual(cb["status"], "ok")
+                self.assertIn("psutil", cb["external_deps"])
+                self.assertIn("psutil", mind.weights.get("codebase_external_deps", []))
+
+                def _fake_execute_tool(name: str, arguments: dict, **_kwargs):
+                    if name == "web_search":
+                        return json.dumps(
+                            {
+                                "query": arguments["query"],
+                                "results": [
+                                    {
+                                        "title": "psutil documentation — process and system utilities",
+                                        "url": "https://psutil.readthedocs.io/en/latest/",
+                                    }
+                                ],
+                            }
+                        )
+                    if name == "fetch_url":
+                        return json.dumps(
+                            {
+                                "url": arguments["url"],
+                                "content": "psutil is a cross-platform library for retrieving information on running processes and system utilization.",
+                            }
+                        )
+                    return "{}"
+
+                with (
+                    patch("sysagent.tools.execute_tool", side_effect=_fake_execute_tool),
+                    patch.dict(os.environ, {"SYSAGENT_TESTING": "1"}),
+                ):
+                    res = mind.research_codebase_concepts(topic="psutil", max_topics=1)
+                    self.assertEqual(res["status"], "ok")
+                    self.assertEqual(res["count"], 1)
+                    self.assertEqual(res["researched"][0]["topic"], "psutil")
+
+                    # Dedup check: auto-selecting with only psutil in external_deps skips recently researched topic
+                    mind.weights["codebase_external_deps"] = ["psutil"]
+                    res_dup = mind.research_codebase_concepts(max_topics=1)
+                    self.assertEqual(res_dup["status"], "up_to_date")
+
+                    # Route check
+                    client = TestClient(srv.create_app())
+                    r_api = client.post("/api/cortex/research", json={"topic": "httpx", "max_topics": 1})
+                    self.assertEqual(r_api.status_code, 200)
+                    self.assertEqual(r_api.json()["status"], "ok")
+                    self.assertEqual(srv.brain.cortex.last_research.get("count"), 1)
+
+                lessons = db.list_lessons(limit=10)
+                self.assertTrue(any(l["context"] == "codebase_web_research" for l in lessons))
+                memories = db.list_memories()
+                self.assertTrue(any(m["key"] == "codebase_concept:psutil" for m in memories))
+                distilled_txt = lm.DISTILLED_FILE.read_text(encoding="utf-8")
+                self.assertIn("self_codebase_research", distilled_txt)
+            finally:
+                lm.DATASET_DIR, lm.MODELS_DIR, lm.WEIGHTS_FILE, lm.DISTILLED_FILE, lm.LORA_TRAIN_FILE = (
+                    orig_ds,
+                    orig_m,
+                    orig_w,
+                    orig_df,
+                    orig_l,
+                )
                 srv.storage = orig_storage
                 srv.brain.storage = orig_brain_storage
                 srv.brain.cortex.storage = orig_cortex_storage

@@ -90,6 +90,15 @@ def build_brain_router(srv: Any) -> APIRouter:
     async def api_cortex_think() -> dict[str, Any]:
         return await asyncio.to_thread(srv.brain.cortex.inner_monologue_cycle, True)
 
+    @router.post("/api/cortex/research")
+    async def api_cortex_research(body: dict[str, Any] | None = None) -> dict[str, Any]:
+        payload = body or {}
+        topic = str(payload.get("topic") or "").strip() or None
+        max_topics = max(1, min(5, int(payload.get("max_topics") or 2)))
+        return await asyncio.to_thread(
+            srv.brain.cortex.research_codebase_cycle, True, topic, max_topics
+        )
+
     @router.get("/api/cortex/hypotheses")
     async def api_cortex_hypotheses() -> dict[str, Any]:
         from .neural import NeuralEngine
