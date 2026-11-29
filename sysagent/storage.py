@@ -75,6 +75,10 @@ class Storage(_BrainStorageMixin):
         with self._lock:
             if self._conn is not None:
                 try:
+                    self._conn.execute("PRAGMA optimize;")
+                except Exception:
+                    pass
+                try:
                     self._conn.close()
                 except Exception:
                     pass
@@ -94,6 +98,8 @@ class Storage(_BrainStorageMixin):
             conn.execute("PRAGMA journal_mode=WAL;")
             conn.execute("PRAGMA synchronous=NORMAL;")
             conn.execute("PRAGMA temp_store=MEMORY;")
+            conn.execute("PRAGMA cache_size=-16000;")
+            conn.execute("PRAGMA mmap_size=67108864;")
             self._conn = conn
         return self._conn
 
@@ -1344,7 +1350,9 @@ class Storage(_BrainStorageMixin):
                 if deleted > 0:
                     self._fts_dirty = True
             try:
-                self._connect().execute("PRAGMA wal_checkpoint(PASSIVE);")
+                conn = self._connect()
+                conn.execute("PRAGMA wal_checkpoint(PASSIVE);")
+                conn.execute("PRAGMA optimize;")
             except sqlite3.OperationalError:
                 pass
             return deleted

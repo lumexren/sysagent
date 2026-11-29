@@ -1605,6 +1605,124 @@ class SelfAwarenessAndMultiStepTests(unittest.TestCase):
         with self.assertRaises(sqlite3.ProgrammingError):
             raw_conn.execute("SELECT 1")
 
+    def test_efficiency_upgrades_delta_acp_idle_reap_mtime_cache_and_sqlite_pragmas(self) -> None:
+        import subprocess
+        import sys
+        import time
+
+        from sysagent.agy_acp import close_shared_acp_transport, get_shared_acp_transport
+        from sysagent.auth import _AgyCliInteractions
+        from sysagent.self_ops import ToolCache
+
+        # 1) Delta-only ACP prompt on persistent live session & idle auto-unload
+        close_shared_acp_transport()
+        mock_acp_py = self.root / "mock_acp_delta.py"
+        prompts_log = self.root / "acp_prompts_seen.json"
+        mock_acp_py.write_text(
+            "import json, sys, pathlib\n"
+            f"log_file = pathlib.Path({str(prompts_log)!r})\n"
+            "seen = []\n"
+            "while True:\n"
+            "    raw = sys.stdin.readline()\n"
+            "    if not raw:\n"
+            "        break\n"
+            "    raw = raw.strip()\n"
+            "    if not raw:\n"
+            "        continue\n"
+            "    req = json.loads(raw)\n"
+            "    rid = req.get('id')\n"
+            "    m = req.get('method')\n"
+            "    if m == 'initialize':\n"
+            "        print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {'protocolVersion': 1}}), flush=True)\n"
+            "    elif m == 'session/new':\n"
+            "        print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {'sessionId': 'sid-delta'}}), flush=True)\n"
+            "    elif m in ('session/set_model', 'session/close'):\n"
+            "        print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {}}), flush=True)\n"
+            "    elif m == 'session/prompt':\n"
+            "        sid = req['params']['sessionId']\n"
+            "        txt = req['params']['prompt'][0]['text']\n"
+            "        seen.append(txt)\n"
+            "        log_file.write_text(json.dumps(seen), encoding='utf-8')\n"
+            "        print(json.dumps({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': sid, 'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': f'ack:{len(seen)}'}}}}), flush=True)\n"
+            "        print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {'stopReason': 'end_turn'}}), flush=True)\n",
+            encoding="utf-8",
+        )
+        real_popen = subprocess.Popen
+
+        def _fake_popen(cmd, *args, **kwargs):
+            return real_popen([sys.executable, str(mock_acp_py)], *args, **kwargs)
+
+        try:
+            with (
+                patch("sysagent.agy_acp.subprocess.Popen", side_effect=_fake_popen),
+                patch.dict(os.environ, {"SYSAGENT_TESTING": "0", "SYSAGENT_AGY_ACP": "1"}),
+            ):
+                cli = _AgyCliInteractions("/usr/bin/agy-delta")
+                r1 = cli.create(
+                    model="gemini-4-neon",
+                    system_instruction="Be concise.",
+                    input="turn 1",
+                    stream=False,
+                )
+                r2 = cli.create(
+                    model="gemini-4-neon",
+                    system_instruction="Be concise.",
+                    input="turn 2",
+                    previous_interaction_id=r1.id,
+                    stream=False,
+                )
+                self.assertEqual(r1.output_text, "ack:1")
+                self.assertEqual(r2.output_text, "ack:2")
+                seen_prompts = json.loads(prompts_log.read_text(encoding="utf-8"))
+                self.assertEqual(len(seen_prompts), 2)
+                self.assertIn("SYSTEM INSTRUCTION:\nBe concise.", seen_prompts[0])
+                self.assertIn("USER INPUT:\nturn 1", seen_prompts[0])
+                self.assertNotIn("SYSTEM INSTRUCTION:", seen_prompts[1])
+                self.assertEqual(seen_prompts[1], "USER INPUT:\nturn 2")
+
+                tr = get_shared_acp_transport("/usr/bin/agy-delta")
+                self.assertTrue(tr.is_alive())
+                self.assertFalse(tr.reap_if_idle(now=tr._last_used + 1.0))
+                self.assertTrue(tr.reap_if_idle(now=tr._last_used + tr.idle_timeout_sec + 1.0))
+                self.assertFalse(tr.is_alive())
+        finally:
+            close_shared_acp_transport()
+
+        # 2) AgentManager.cancel_active_turn delegates to interactions.cancel
+        st = Storage(self.root / "eff.db")
+        try:
+            am = AgentManager(
+                Settings(socket_path=str(self.root / "s.sock")),
+                MagicMock(),
+                st,
+                plugins=PluginRegistry(),
+            )
+            cancel_mock = MagicMock(return_value=True)
+            fake_client = SimpleNamespace(interactions=SimpleNamespace(cancel=cancel_mock))
+            am.sessions["ws-1"] = "inter-99"
+            with patch.object(am, "_get_client", return_value=fake_client):
+                self.assertTrue(am.cancel_active_turn("ws-1"))
+            cancel_mock.assert_called_once_with("inter-99")
+
+            # 3) ToolCache mtime_ns invalidation for read_file
+            watched = self.root / "cached_note.txt"
+            watched.write_text("v1", encoding="utf-8")
+            tc = ToolCache(ttl_sec=60.0)
+            tc.set("read_file", {"path": str(watched)}, "v1")
+            self.assertEqual(tc.get("read_file", {"path": str(watched)}), "v1")
+            watched.write_text("v2", encoding="utf-8")
+            future_ns = time.time_ns() + 2_000_000_000
+            os.utime(watched, ns=(future_ns, future_ns))
+            self.assertIsNone(tc.get("read_file", {"path": str(watched)}))
+
+            # 4) SQLite PRAGMA cache_size=-16000 and optimize on prune_and_checkpoint/close
+            row = st._connect().execute("PRAGMA cache_size;").fetchone()
+            self.assertIsNotNone(row)
+            self.assertEqual(int(row[0]), -16000)
+            st.prune_and_checkpoint()
+        finally:
+            st.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -115,6 +115,7 @@ async def lifespan(_app: FastAPI):
     auth.initialize()
     testing_mode = os.environ.get("SYSAGENT_TESTING") == "1"
     watchdog_task: asyncio.Task[None] | None = None
+    idle_reap_task: asyncio.Task[None] | None = None
     if not testing_mode:
         await asyncio.to_thread(self_guard.on_startup)
         watcher.start()
@@ -135,6 +136,18 @@ async def lifespan(_app: FastAPI):
                     _sd_notify("WATCHDOG=1")
 
             watchdog_task = asyncio.create_task(_watchdog_loop())
+
+        async def _acp_idle_reap_loop() -> None:
+            from .agy_acp import reap_idle_acp_transports
+
+            while True:
+                await asyncio.sleep(60.0)
+                try:
+                    await asyncio.to_thread(reap_idle_acp_transports)
+                except Exception:
+                    pass
+
+        idle_reap_task = asyncio.create_task(_acp_idle_reap_loop())
     sock = Path(settings.socket_path)
 
     async def _chmod_socket_when_ready() -> None:
@@ -154,6 +167,8 @@ async def lifespan(_app: FastAPI):
         chmod_task.cancel()
         if watchdog_task is not None:
             watchdog_task.cancel()
+        if idle_reap_task is not None:
+            idle_reap_task.cancel()
         logger.info("Stopping SysAgent Daemon")
         if not testing_mode:
             _sd_notify("STOPPING=1")
@@ -978,6 +993,7 @@ async def ws_chat(websocket: WebSocket) -> None:
                 for aid, pend in list(agent.pending_approvals.items()):
                     if pend.session_id == session_id:
                         agent.resolve_approval(aid, False)
+                agent.cancel_active_turn(session_id)
                 if turn_task and not turn_task.done():
                     turn_task.cancel()
                 else:
@@ -1021,6 +1037,7 @@ async def ws_chat(websocket: WebSocket) -> None:
                 turn_task = asyncio.create_task(handle_message(user_text, locale_override))
     except WebSocketDisconnect:
         if turn_task and not turn_task.done():
+            agent.cancel_active_turn(session_id)
             turn_task.cancel()
 
 

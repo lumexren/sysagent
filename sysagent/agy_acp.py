@@ -16,7 +16,7 @@ from typing import Any
 class AgyAcpTransport:
     """Thread-safe warm `agy acp --stdio` JSON-RPC 2.0 transport with real-time token streaming."""
 
-    def __init__(self, agy_bin: str) -> None:
+    def __init__(self, agy_bin: str, idle_timeout_sec: float | None = None) -> None:
         self.agy_bin = agy_bin
         self._lock = threading.RLock()
         self._write_lock = threading.Lock()
@@ -27,9 +27,23 @@ class AgyAcpTransport:
         self._session_models: dict[str, str] = {}
         self._atexit_registered = False
         self._rx_buf = bytearray()
+        self.idle_timeout_sec = float(
+            idle_timeout_sec
+            if idle_timeout_sec is not None
+            else (os.environ.get("SYSAGENT_ACP_IDLE_SEC", "900") or "900")
+        )
+        self._last_used = time.monotonic()
 
     def is_alive(self) -> bool:
         return self._proc is not None and self._proc.poll() is None
+
+    def has_live_session(self, session_key: str | None) -> bool:
+        return bool(
+            session_key
+            and self.is_alive()
+            and self._initialized
+            and session_key in self._sessions
+        )
 
     def close(self) -> None:
         with self._lock:
@@ -273,6 +287,7 @@ class AgyAcpTransport:
     ) -> str:
         """Send a prompt over the warm ACP stdio process and return the full assistant text."""
         with self._lock:
+            self._last_used = time.monotonic()
             self._ensure_started()
             ephemeral = session_key is None
             sid = self._get_or_create_session(session_key)
@@ -312,6 +327,7 @@ class AgyAcpTransport:
                     raise RuntimeError(f"ACP prompt error: {msg}")
                 return "".join(chunks).strip()
             finally:
+                self._last_used = time.monotonic()
                 if ephemeral:
                     self._close_session(sid)
 
@@ -324,6 +340,7 @@ class AgyAcpTransport:
     ) -> Iterator[tuple[str, str]]:
         """Yield `(kind, text)` tuples (`'text'` or `'thought'`) in real time from warm ACP stdio."""
         with self._lock:
+            self._last_used = time.monotonic()
             self._ensure_started()
             ephemeral = session_key is None
             sid = self._get_or_create_session(session_key)
@@ -379,8 +396,26 @@ class AgyAcpTransport:
                 self.close()
                 raise RuntimeError("ACP stream timed out or process exited")
             finally:
+                self._last_used = time.monotonic()
                 if ephemeral:
                     self._close_session(sid)
+
+    def reap_if_idle(self, now: float | None = None) -> bool:
+        """Close the warm ACP subprocess if it has been idle longer than `idle_timeout_sec`."""
+        if self.idle_timeout_sec <= 0 or not self.is_alive():
+            return False
+        cur = time.monotonic() if now is None else now
+        if (cur - self._last_used) < self.idle_timeout_sec:
+            return False
+        if not self._lock.acquire(blocking=False):
+            return False
+        try:
+            if self.is_alive() and (cur - self._last_used) >= self.idle_timeout_sec:
+                self.close()
+                return True
+            return False
+        finally:
+            self._lock.release()
 
     def cancel_session(self, session_key: str) -> bool:
         """Send a non-blocking JSON-RPC `session/cancel` notification for an active session."""
@@ -434,3 +469,17 @@ def close_shared_acp_transport() -> None:
             tr.close()
         except Exception:
             pass
+
+
+def reap_idle_acp_transports() -> int:
+    """Close any shared ACP transports that exceeded their idle timeout; return count reaped."""
+    with _SHARED_LOCK:
+        transports = list(_SHARED_TRANSPORTS.values())
+    reaped = 0
+    for tr in transports:
+        try:
+            if tr.reap_if_idle():
+                reaped += 1
+        except Exception:
+            pass
+    return reaped

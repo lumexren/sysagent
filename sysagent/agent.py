@@ -452,6 +452,18 @@ class AgentManager:
             return True
         return False
 
+    def cancel_active_turn(self, session_id: str) -> bool:
+        """Cancel any active backend ACP generation for `session_id`."""
+        prev_id = self.sessions.get(session_id)
+        try:
+            client = self._get_client()
+            interactions = getattr(client, "interactions", None)
+            if interactions is not None and hasattr(interactions, "cancel"):
+                return bool(interactions.cancel(prev_id))
+        except Exception:
+            pass
+        return False
+
     def reset_session(self, session_id: str) -> None:
         self.sessions.pop(session_id, None)
         self._session_models.pop(session_id, None)

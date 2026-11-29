@@ -60,6 +60,7 @@ class _AgyCliInteractions:
         self.agy_bin = agy_bin
         self._history: dict[str, list[str]] = {}
         self._acp_session_keys: dict[str, str] = {}
+        self._last_active_session_key: str | None = None
         self._acp = get_shared_acp_transport(agy_bin)
         self._use_acp = os.environ.get("SYSAGENT_AGY_ACP", "1").strip().lower() not in {
             "0",
@@ -132,10 +133,34 @@ class _AgyCliInteractions:
         parts.extend(compacted)
         return "\n\n---\n\n".join(parts), history
 
-    def _invoke_cli(self, full_prompt: str, agy_model: str, session_key: str | None = None) -> str:
+    @staticmethod
+    def _build_delta_prompt(input_data: Any) -> str:
+        """Build a minimal delta prompt for an already-live persistent ACP session."""
+        if isinstance(input_data, list):
+            res_lines = []
+            for item in input_data:
+                if isinstance(item, dict) and item.get("type") == "function_result":
+                    res_lines.append(f"Tool `{item.get('name')}` returned:\n{item.get('result')}")
+                else:
+                    res_lines.append(json.dumps(item, ensure_ascii=False))
+            return "TOOL RESULTS:\n" + "\n\n".join(res_lines)
+        return f"USER INPUT:\n{input_data}"
+
+    def _invoke_cli(
+        self,
+        full_prompt: str,
+        agy_model: str,
+        session_key: str | None = None,
+        acp_prompt: str | None = None,
+    ) -> str:
         if self._use_acp and os.environ.get("SYSAGENT_TESTING") != "1":
             try:
-                return self._acp.prompt(full_prompt, agy_model, session_key=session_key, timeout=90.0)
+                return self._acp.prompt(
+                    acp_prompt if acp_prompt is not None else full_prompt,
+                    agy_model,
+                    session_key=session_key,
+                    timeout=90.0,
+                )
             except Exception:
                 pass
         proc = subprocess.run(
@@ -209,9 +234,12 @@ class _AgyCliInteractions:
         new_id = f"agy-{uuid.uuid4().hex[:10]}"
         session_key = self._acp_session_keys.get(previous_interaction_id or "") or f"sess-{uuid.uuid4().hex[:10]}"
         self._acp_session_keys[new_id] = session_key
+        self._last_active_session_key = session_key
         if len(self._acp_session_keys) > 256:
             oldest_sk = next(iter(self._acp_session_keys))
             self._acp_session_keys.pop(oldest_sk, None)
+        use_delta = bool(previous_interaction_id and self._acp.has_live_session(session_key))
+        acp_prompt = self._build_delta_prompt(input) if use_delta else full_prompt
 
         if stream:
             if self._use_acp and os.environ.get("SYSAGENT_TESTING") != "1":
@@ -219,7 +247,7 @@ class _AgyCliInteractions:
                     chunks: list[str] = []
                     try:
                         for kind, chunk in self._acp.stream_prompt(
-                            full_prompt,
+                            acp_prompt,
                             agy_model,
                             session_key=session_key,
                             timeout=90.0,
@@ -235,7 +263,12 @@ class _AgyCliInteractions:
                         if chunks:
                             full_text = "".join(chunks).strip()
                         else:
-                            full_text = self._invoke_cli(full_prompt, agy_model, session_key=session_key)
+                            full_text = self._invoke_cli(
+                                full_prompt,
+                                agy_model,
+                                session_key=session_key,
+                                acp_prompt=full_prompt,
+                            )
                             yield SimpleNamespace(
                                 event_type="step.delta",
                                 delta=SimpleNamespace(type="text", text=full_text),
@@ -248,7 +281,12 @@ class _AgyCliInteractions:
                     )
                 return _acp_gen()
 
-            text = self._invoke_cli(full_prompt, agy_model, session_key=session_key)
+            text = self._invoke_cli(
+                full_prompt,
+                agy_model,
+                session_key=session_key,
+                acp_prompt=acp_prompt,
+            )
             history.append(f"ASSISTANT:\n{text}")
             self._history[new_id] = history[-16:]
 
@@ -263,7 +301,12 @@ class _AgyCliInteractions:
                 )
             return _gen()
 
-        text = self._invoke_cli(full_prompt, agy_model, session_key=session_key)
+        text = self._invoke_cli(
+            full_prompt,
+            agy_model,
+            session_key=session_key,
+            acp_prompt=acp_prompt,
+        )
 
         if tools and ("__tool_calls__" in text or '"tool_calls"' in text):
             raw_calls, preamble_text = self._extract_calls(text)
@@ -329,9 +372,9 @@ class _AgyCliInteractions:
             self._history.pop(oldest, None)
         return SimpleNamespace(id=new_id, steps=[], output_text=text)
 
-    def cancel(self, interaction_id: str) -> bool:
-        """Cancel an active ACP turn associated with `interaction_id`."""
-        skey = self._acp_session_keys.get(interaction_id)
+    def cancel(self, interaction_id: str | None = None) -> bool:
+        """Cancel an active ACP turn associated with `interaction_id` or the latest active session."""
+        skey = self._acp_session_keys.get(interaction_id or "") or self._last_active_session_key
         if not skey:
             return False
         return self._acp.cancel_session(skey)

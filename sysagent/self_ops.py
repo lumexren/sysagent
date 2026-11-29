@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import gc
 import json
+import os
 import re
 import threading
 import time
@@ -205,8 +206,20 @@ class ToolCache:
         self.ttl_sec = ttl_sec
         self.max_entries = max_entries
         self._lock = threading.Lock()
-        self._store: dict[str, tuple[float, Any]] = {}
+        self._store: dict[str, tuple[float, Any, int | None]] = {}
         self._tool_ttls: dict[str, float] = {}
+
+    @staticmethod
+    def _stat_mtime_ns(name: str, args: dict[str, Any]) -> int | None:
+        if name not in {"read_file", "list_directory"}:
+            return None
+        p = args.get("path")
+        if not isinstance(p, str) or not p.strip():
+            return None
+        try:
+            return os.stat(Path(p).expanduser()).st_mtime_ns
+        except OSError:
+            return None
 
     def get_ttl(self, name: str) -> float:
         """Return the adaptive TTL for `name` (falling back to default `ttl_sec`)."""
@@ -249,7 +262,9 @@ class ToolCache:
         with self._lock:
             entry = self._store.get(key)
             if entry and (time.monotonic() - entry[0]) <= eff_ttl:
-                return entry[1]
+                cached_mtime = entry[2]
+                if cached_mtime is None or self._stat_mtime_ns(name, args) == cached_mtime:
+                    return entry[1]
             self._store.pop(key, None)
         return None
 
@@ -258,11 +273,12 @@ class ToolCache:
             return
         key = f"{name}:{json.dumps(args, sort_keys=True)}"
         now = time.monotonic()
+        mtime_ns = self._stat_mtime_ns(name, args)
         with self._lock:
             if len(self._store) >= self.max_entries:
                 expired = [
                     k
-                    for k, (ts, _) in self._store.items()
+                    for k, (ts, _, _) in self._store.items()
                     if (now - ts) > self.get_ttl(k.split(":", 1)[0])
                 ]
                 for k in expired:
@@ -270,7 +286,7 @@ class ToolCache:
                 if len(self._store) >= self.max_entries:
                     oldest_key = min(self._store, key=lambda k: self._store[k][0])
                     self._store.pop(oldest_key, None)
-            self._store[key] = (now, value)
+            self._store[key] = (now, value, mtime_ns)
 
     def invalidate_all(self) -> None:
         with self._lock:

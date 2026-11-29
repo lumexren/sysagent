@@ -4,7 +4,9 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=simple
+Type=notify
+WatchdogSec=30s
+TimeoutStopSec=15s
 WorkingDirectory=%h/Projects/sysagent
 ExecStart=%h/Projects/sysagent/.venv/bin/python -m sysagent.cli serve
 Restart=on-failure
