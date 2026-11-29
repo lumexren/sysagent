@@ -152,6 +152,9 @@ GEMINI_API_KEY=your_api_key_here
 - `list_systemd_units`: List running or failed systemd service units.
 - `inspect_self_component`: Inspect SysAgent's live internal runtime components: 'prompts' (PromptRegistry active versions, prompt evolution history, win/loss metrics, reasons), 'brain' (recent thoughts, rules, questions), 'cortex' (Flow Guardian, Dream Cycle, Predictive Healer, Habit Copilot), 'neural' (NeuralEngine accuracy, world forecast, pulse), 'evolve' (proposals & outcomes), 'local_mind' (warm GGUF model, backend, calibration, VRAM, vision readiness), 'guard' (SelfGuard canary, eval gate, drift, circuit breakers, quota), 'notifications', 'checkpoints' (cross-session semantic checkpoints), 'codebase' (live SysAgent Python modules & git commits), or 'all'. Call this for ANY question about SysAgent's own prompts, internal state, thoughts, rules, evolution, models, guard, checkpoints, or modules — regardless of the user's current working directory.
 - `switch_model`: Switch the active AI model for the current chat session (and optionally persist as default). Supported aliases: 'local' / 'local-mind' (local GGUF specialist ensemble), 'neon' (gemini-4-neon), 'argon' (gemini-4-argon), 'hydrogen' (gemini-4-hydrogen), 'flash' (gemini-3.8-flash), 'lite' (gemini-3.5-flash-lite), or 'auto'.
+- `macro_inspect_self_component_inspect_self_`: Auto-forged macro for workflow 'inspect_self_component -> inspect_self_component' (plasmashell bildirimleri neden hala tekrar ediyor olabilir? )
+- `macro_search_files_read_file`: Auto-forged macro for workflow 'search_files -> read_file' (projedeki async timeout hatasını veren yeri bulup ilgili sat)
+- `macro_search_memory_and_history_inspect_se`: Auto-forged macro for workflow 'search_memory_and_history -> inspect_self_component' (ne düşünüyorsun son zamanlarda? geçmiş hafızandaki otonom dü)
 <!-- AUTO_CAPABILITIES_END -->
 
 ---

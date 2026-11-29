@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import os
 import unittest
-from unittest.mock import MagicMock
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import psutil
 
 from sysagent.evolve_safety import PROTECTED_CORE_MODULES, check_blast_radius
 from sysagent.safety import (
     assess_tool_call,
+    compute_dry_run_preview,
     is_auto_trust_allowed,
     neural_risk_note,
 )
@@ -115,6 +120,45 @@ class TestAutoTrustAndEvolveSafety(unittest.TestCase):
         note = neural_risk_note("run_command", {"command": "rm x"}, storage=None, neural_engine=engine)
         self.assertIn("Neural warning (0.82)", note)
         engine.spreading_activation.assert_called_once()
+
+
+class TestDryRunKillPreview(unittest.TestCase):
+    def test_kill_live_pid_includes_process_details(self):
+        pid = os.getpid()
+        proc_name = psutil.Process(pid).name()
+        preview = compute_dry_run_preview("run_command", {"command": f"kill -9 {pid}"})
+        self.assertIn("Target process:", preview)
+        self.assertIn(f"PID {pid}: {proc_name}", preview)
+        self.assertIn("MB", preview)
+
+    def test_sudo_kill_with_signal_flag_resolves_process(self):
+        pid = os.getpid()
+        proc_name = psutil.Process(pid).name()
+        preview = compute_dry_run_preview("run_command", {"command": f"sudo kill -s TERM {pid}"})
+        self.assertIn("Target process:", preview)
+        self.assertIn(f"PID {pid}: {proc_name}", preview)
+
+    def test_kill_nonexistent_pid_reports_not_running(self):
+        preview = compute_dry_run_preview("run_command", {"command": "kill -9 99999999"})
+        self.assertIn("PID 99999999: not running", preview)
+
+    def test_pkill_full_and_no_match(self):
+        fake_proc = SimpleNamespace(
+            info={
+                "pid": 46046,
+                "name": "python3",
+                "username": "eren",
+                "cmdline": ["python3", "-m", "my_unique_worker_xyz"],
+                "memory_info": SimpleNamespace(rss=64 * 1024 * 1024),
+            }
+        )
+        with patch("psutil.process_iter", return_value=[fake_proc]):
+            matched = compute_dry_run_preview("run_command", {"command": "pkill -f my_unique_worker_xyz"})
+            self.assertIn("Matching processes (1):", matched)
+            self.assertIn("PID 46046: python3 (64 MB)", matched)
+
+            unmatched = compute_dry_run_preview("run_command", {"command": "pkill -f nonexistent_proc_zzz"})
+            self.assertIn("No running processes matching 'nonexistent_proc_zzz'", unmatched)
 
 
 if __name__ == "__main__":

@@ -1039,7 +1039,7 @@ class AgentManager:
                     notif_body = "\n".join(parts_body)
                     notif_handle = self.watcher._send_desktop_notification(
                         f"{self.settings.agent_name} — {t('approval_required', loc)}",
-                        notif_body[:240],
+                        notif_body[:360],
                         urgency="critical" if assessment.risk_level == "high" else "normal",
                         category="approval",
                         actions=[

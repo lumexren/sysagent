@@ -355,6 +355,179 @@ def assess_tool_call(
     return SafetyAssessment(True, f"Unknown tool: {tool_name}", "high")
 
 
+def _describe_kill_targets(cmd: str) -> str:
+    """Resolve live process details for kill, pkill, and killall commands."""
+    from pathlib import Path
+    import re
+
+    try:
+        import psutil
+    except ImportError:
+        return ""
+
+    # Split chained shell commands (&&, ||, ;) into segments
+    segments = [s.strip() for s in re.split(r"\s*(?:&&|\|\||;)\s*", cmd) if s.strip()]
+    for seg_str in segments:
+        try:
+            tokens = shlex.split(seg_str)
+        except ValueError:
+            tokens = seg_str.split()
+        if not tokens:
+            continue
+
+        # Strip leading sudo / doas and their flags
+        idx = 0
+        while idx < len(tokens) and Path(tokens[idx]).name in ("sudo", "doas"):
+            idx += 1
+            while idx < len(tokens) and tokens[idx].startswith("-"):
+                flag = tokens[idx]
+                idx += 1
+                if flag in ("-u", "-g", "-C", "-h", "-p") and idx < len(tokens):
+                    idx += 1
+
+        if idx >= len(tokens):
+            continue
+
+        prog = Path(tokens[idx]).name
+        args = tokens[idx + 1 :]
+
+        if prog == "kill":
+            pids: list[int] = []
+            i = 0
+            while i < len(args):
+                tok = args[i]
+                if tok in ("-s", "--signal"):
+                    i += 2
+                    continue
+                if tok.startswith("--signal=") or tok in ("-l", "-L") or tok.startswith("-"):
+                    i += 1
+                    continue
+                if tok.isdigit():
+                    pids.append(int(tok))
+                i += 1
+
+            if not pids:
+                continue
+
+            descriptions: list[str] = []
+            for pid in pids[:4]:
+                try:
+                    proc = psutil.Process(pid)
+                    name = proc.name()
+                    try:
+                        user = proc.username()
+                    except (psutil.AccessDenied, psutil.NoSuchProcess):
+                        user = "?"
+                    try:
+                        rss_mb = proc.memory_info().rss / (1024 * 1024)
+                    except (psutil.AccessDenied, psutil.NoSuchProcess):
+                        rss_mb = 0.0
+                    try:
+                        cmdline = " ".join(proc.cmdline()).strip()
+                    except (psutil.AccessDenied, psutil.NoSuchProcess):
+                        cmdline = ""
+
+                    entry = f"PID {pid}: {name} ({user}, {rss_mb:.0f} MB)"
+                    if cmdline and cmdline != name:
+                        entry += f" — {cmdline[:70]}"
+                    descriptions.append(entry)
+                except psutil.NoSuchProcess:
+                    descriptions.append(f"PID {pid}: not running")
+                except psutil.AccessDenied:
+                    descriptions.append(f"PID {pid}: access denied")
+                except psutil.ZombieProcess:
+                    descriptions.append(f"PID {pid}: zombie")
+
+            extra = f" (+{len(pids) - 4} more)" if len(pids) > 4 else ""
+            prefix = "Target process: " if len(pids) == 1 else "Target processes: "
+            return prefix + "; ".join(descriptions) + extra
+
+        if prog in ("pkill", "killall"):
+            match_full = False
+            exact = prog == "killall"
+            ignore_case = False
+            patterns: list[str] = []
+            value_flags = {"-u", "-U", "-g", "-G", "-P", "-t", "-s", "--signal"}
+            i = 0
+            while i < len(args):
+                tok = args[i]
+                if tok in value_flags:
+                    i += 2
+                    continue
+                if tok.startswith("--signal="):
+                    i += 1
+                    continue
+                if tok in ("-f", "--full"):
+                    match_full = True
+                    i += 1
+                    continue
+                if tok in ("-x", "--exact"):
+                    exact = True
+                    i += 1
+                    continue
+                if tok in ("-i", "-I", "--ignore-case"):
+                    ignore_case = True
+                    i += 1
+                    continue
+                if tok.startswith("-"):
+                    if "f" in tok[1:] and prog == "pkill":
+                        match_full = True
+                    if "x" in tok[1:]:
+                        exact = True
+                    if "i" in tok[1:] or "I" in tok[1:]:
+                        ignore_case = True
+                    i += 1
+                    continue
+                patterns.append(tok)
+                i += 1
+
+            if not patterns:
+                continue
+
+            pat = patterns[-1]
+            flags = re.IGNORECASE if ignore_case else 0
+            try:
+                regex = re.compile(f"^(?:{pat})$" if exact else pat, flags)
+            except re.error:
+                regex = None
+
+            matches: list[tuple[int, str, float, str]] = []
+            for proc in psutil.process_iter(["pid", "name", "username", "cmdline", "memory_info"]):
+                try:
+                    info = proc.info
+                    pname = info.get("name") or ""
+                    pcmd = " ".join(info.get("cmdline") or []).strip()
+                    haystack = pcmd if (prog == "pkill" and match_full and pcmd) else pname
+                    if not haystack:
+                        continue
+                    if regex is not None:
+                        matched = bool(regex.search(haystack))
+                    elif ignore_case:
+                        matched = pat.lower() == haystack.lower() if exact else pat.lower() in haystack.lower()
+                    else:
+                        matched = pat == haystack if exact else pat in haystack
+                    if matched:
+                        mem = info.get("memory_info")
+                        rss_mb = (mem.rss / (1024 * 1024)) if mem else 0.0
+                        matches.append((int(info["pid"]), pname, rss_mb, pcmd))
+                except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                    continue
+
+            if not matches:
+                return f"No running processes matching '{pat}'"
+
+            formatted: list[str] = []
+            for pid, pname, rss_mb, pcmd in matches[:4]:
+                item = f"PID {pid}: {pname} ({rss_mb:.0f} MB)"
+                if len(matches) == 1 and pcmd and pcmd != pname:
+                    item += f" — {pcmd[:60]}"
+                formatted.append(item)
+            extra = f" (+{len(matches) - 4} more)" if len(matches) > 4 else ""
+            return f"Matching processes ({len(matches)}): " + "; ".join(formatted) + extra
+
+    return ""
+
+
 def compute_dry_run_preview(tool_name: str, arguments: dict[str, Any]) -> str:
     """Compute a lightweight impact preview (dry-run) for an approval-gated tool call."""
     from pathlib import Path
@@ -386,6 +559,9 @@ def compute_dry_run_preview(tool_name: str, arguments: dict[str, Any]) -> str:
 
     if tool_name == "run_command":
         cmd = str(arguments.get("command", "")).strip()
+        kill_preview = _describe_kill_targets(cmd)
+        if kill_preview:
+            return kill_preview
         try:
             tokens = shlex.split(cmd)
         except ValueError:

@@ -424,7 +424,7 @@ class NeuralEngine:
         n_tools = len(tool_classes)
         n_roles = self.weights["W_role"].shape[1]
 
-        if B >= 60:
+        if B >= 100:
             t_counts = np.bincount(y_tool[y_tool >= 0], minlength=max(1, n_tools))
             can_val = np.array(
                 [
