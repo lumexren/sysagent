@@ -463,6 +463,17 @@ class NeuralEngine:
         rw = np.clip(float(max(1, B_tr)) / np.maximum(1.0, rc * max(1, n_roles)), 0.5, 2.5)
         sample_rw = (rw[y_role_tr] / max(1e-6, float(rw[y_role_tr].mean()))).astype(np.float32)
 
+        # Smoothed inverse-frequency class weights for imbalanced tool classes
+        if len(tool_rows_tr):
+            tc = np.bincount(y_tool_tr[tool_rows_tr], minlength=max(1, n_tools)).astype(np.float32)
+            active_tools = max(1, int((tc > 0).sum()))
+            tw = np.clip(float(n_trows_tr) / np.maximum(1.0, tc * active_tools), 0.25, 4.0)
+            sample_tw = (
+                tw[y_tool_tr[tool_rows_tr]] / max(1e-6, float(tw[y_tool_tr[tool_rows_tr]].mean()))
+            ).astype(np.float32)
+        else:
+            sample_tw = np.ones((0,), dtype=np.float32)
+
         X_val_p, y_val_p = self._build_patch_critic_data()
 
         initial_loss: float | None = None
@@ -475,7 +486,7 @@ class NeuralEngine:
             probs_r = cache["probs_role"]
 
             loss_t = (
-                -float(np.log(np.clip(probs_t[tool_rows_tr, y_tool_tr[tool_rows_tr]], 1e-8, 1.0)).mean())
+                -float((sample_tw * np.log(np.clip(probs_t[tool_rows_tr, y_tool_tr[tool_rows_tr]], 1e-8, 1.0))).mean())
                 if len(tool_rows_tr)
                 else 0.0
             )
@@ -489,7 +500,9 @@ class NeuralEngine:
 
             dlogits_t = np.zeros_like(probs_t)
             if len(tool_rows_tr):
-                dlogits_t[tool_rows_tr] = (probs_t[tool_rows_tr] - Y_tool_oh[tool_rows_tr]) / float(n_trows_tr)
+                dlogits_t[tool_rows_tr] = (
+                    (probs_t[tool_rows_tr] - Y_tool_oh[tool_rows_tr]) * sample_tw[:, None]
+                ) / float(n_trows_tr)
             dlogits_r = 0.35 * ((probs_r - Y_role_oh) * sample_rw[:, None]) / float(max(1, B_tr))
 
             h2 = cache["h2"]
