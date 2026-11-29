@@ -785,6 +785,12 @@ class _LocalDistillMixin:
             }
 
         stdlib_mods = getattr(sys, "stdlib_module_names", set())
+        try:
+            from .evolve_safety import build_codebase_call_graph
+
+            call_graph = build_codebase_call_graph(pkg_dir)
+        except Exception:
+            call_graph = {}
         new_records: list[dict[str, Any]] = []
         external_deps: set[str] = set()
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -830,10 +836,12 @@ class _LocalDistillMixin:
 
             sym_txt = ", ".join(syms[:8]) if syms else "internal helpers"
             deps = mod_ext_deps[:4] + [f".{m}" for m in internal_deps[:4]]
+            used_by = list((call_graph.get(mod_path.stem) or {}).get("imported_by") or [])[:5]
+            used_by_txt = f" Used by: {', '.join(used_by)}." if used_by else ""
             stem = mod_path.stem
             reply = (
                 f"{mod_path.name} ({mod_path}): {doc or stem}. "
-                f"Symbols: {sym_txt}. Uses: {', '.join(deps[:6]) or 'stdlib'}."
+                f"Symbols: {sym_txt}. Uses: {', '.join(deps[:6]) or 'stdlib'}.{used_by_txt}"
             )
             new_records.append(
                 {
@@ -1036,3 +1044,130 @@ class _LocalDistillMixin:
                     pass
 
         return {"status": "ok", "researched": researched_items, "count": len(researched_items)}
+
+    def research_error_signature(self, error_text: str) -> dict[str, Any]:
+        """Normalize a system/runtime error signature, search the web for fixes, and store a lesson."""
+        import hashlib
+        import re as _re
+        from . import local_mind as _lm
+        from .tools import execute_tool
+
+        raw = str(error_text or "").strip()
+        if not raw:
+            return {"status": "skipped", "reason": "empty_error"}
+
+        sig = _re.sub(r"\b\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}:\d{2}(?:\.\d+)?\b", "", raw)
+        sig = _re.sub(r"0x[0-9a-fA-F]+", "0xADDR", sig)
+        sig = _re.sub(r"\bpid[=:\s]+\d+\b", "pid=N", sig, flags=_re.IGNORECASE)
+        sig = " ".join(sig.split())[:140]
+        sig_hash = hashlib.sha1(sig.encode("utf-8")).hexdigest()[:10]
+
+        researched_map: dict[str, str] = {}
+        if self.storage is not None:  # type: ignore[attr-defined]
+            try:
+                raw_map = self.storage.get_memory("researched_error_signatures")  # type: ignore[attr-defined]
+                if raw_map:
+                    parsed = json.loads(raw_map)
+                    if isinstance(parsed, dict):
+                        researched_map = {str(k): str(v) for k, v in parsed.items()}
+            except Exception:
+                researched_map = {}
+
+        cutoff_ts = datetime.now().timestamp() - (14 * 86400)
+        if sig_hash in researched_map:
+            try:
+                if datetime.fromisoformat(researched_map[sig_hash]).timestamp() > cutoff_ts:
+                    return {"status": "up_to_date", "signature": sig, "hash": sig_hash}
+            except Exception:
+                return {"status": "up_to_date", "signature": sig, "hash": sig_hash}
+
+        query = f"linux {sig[:100]} fix solution"
+        try:
+            raw_search = execute_tool(
+                "web_search",
+                {"query": query, "max_results": 3},
+                storage=self.storage,  # type: ignore[attr-defined]
+            )
+            search_data = json.loads(raw_search) if isinstance(raw_search, str) else {}
+        except Exception:
+            search_data = {}
+
+        results = list(search_data.get("results") or []) if isinstance(search_data, dict) else []
+        titles = [str(r.get("title") or "").strip() for r in results if isinstance(r, dict) and r.get("title")]
+        urls = [str(r.get("url") or "").strip() for r in results if isinstance(r, dict) and r.get("url")]
+
+        excerpt = ""
+        primary_url = urls[0] if urls else ""
+        if primary_url:
+            try:
+                raw_fetch = execute_tool(
+                    "fetch_url",
+                    {"url": primary_url, "max_chars": 2000},
+                    storage=self.storage,  # type: ignore[attr-defined]
+                )
+                if isinstance(raw_fetch, str) and raw_fetch.strip().startswith("{"):
+                    fobj = json.loads(raw_fetch)
+                    excerpt = str(fobj.get("content") or fobj.get("text") or "").strip()
+                elif isinstance(raw_fetch, str):
+                    excerpt = raw_fetch.strip()
+            except Exception:
+                excerpt = ""
+
+        summary = ""
+        if os.environ.get("SYSAGENT_TESTING") != "1" and (titles or excerpt):
+            try:
+                if _lm.find_gguf_model("reasoning", strict=True):
+                    prompt = (
+                        f"Error observed: {sig}\nTitles: {'; '.join(titles[:3])}\n"
+                        f"Excerpt: {excerpt[:1100]}\nSummarize the likely root cause and safe fix in 2 sentences."
+                    )
+                    distilled = self.run_gguf_inference(  # type: ignore[attr-defined]
+                        prompt, preferred_role="reasoning", max_tokens=150
+                    )
+                    if distilled and len(distilled.strip()) >= 20:
+                        summary = distilled.strip()[:420]
+            except Exception:
+                summary = ""
+
+        if not summary:
+            parts: list[str] = []
+            if titles:
+                parts.append("; ".join(titles[:2]))
+            if excerpt:
+                parts.append(" ".join(excerpt.split())[:200])
+            if primary_url:
+                parts.append(f"Source: {primary_url}")
+            summary = f"{sig[:80]} -> " + (" | ".join(parts) if parts else "No web fix found.")
+        summary = summary[:420]
+
+        if self.storage is not None:  # type: ignore[attr-defined]
+            try:
+                self.storage.add_lesson("error_web_research", f"error:{sig[:100]}", summary[:360])  # type: ignore[attr-defined]
+                self.storage.set_memory(f"error_fix:{sig_hash}", summary[:500])  # type: ignore[attr-defined]
+                researched_map[sig_hash] = datetime.now().isoformat(timespec="seconds")
+                self.storage.set_memory("researched_error_signatures", json.dumps(researched_map))  # type: ignore[attr-defined]
+            except Exception:
+                pass
+
+        rec = {
+            "ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "user": f"diagnose error: {sig[:100]}",
+            "tool_calls": [{"name": "web_search", "arguments": {"query": query}}],
+            "reply": summary,
+            "role": "ops",
+            "source": "error_web_research",
+        }
+        try:
+            _lm.DISTILLED_FILE.parent.mkdir(parents=True, exist_ok=True)
+            with _lm.DISTILLED_FILE.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        except Exception:
+            pass
+
+        return {
+            "status": "ok",
+            "signature": sig,
+            "hash": sig_hash,
+            "url": primary_url,
+            "summary": summary,
+        }

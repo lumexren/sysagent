@@ -535,6 +535,49 @@ def _cmd_cortex(
                     data = NeuralBrainCortex(get_settings(), st).set_flow_override(mode)
             print(json.dumps(data, indent=2, ensure_ascii=False))
             return
+        if action == "think":
+            try:
+                resp = ipc_post(f"{base_url}/api/cortex/think", headers=hdrs, timeout=30)
+                resp.raise_for_status()
+                data = resp.json()
+            except Exception:
+                from .cortex import NeuralBrainCortex
+
+                with Storage() as st:
+                    data = NeuralBrainCortex(get_settings(), st).inner_monologue_cycle(force=True)
+            print(json.dumps(data, indent=2, ensure_ascii=False))
+            return
+        if action == "research":
+            try:
+                resp = ipc_post(
+                    f"{base_url}/api/cortex/research",
+                    json={"topic": arg} if arg else {},
+                    headers=hdrs,
+                    timeout=60,
+                )
+                resp.raise_for_status()
+                data = resp.json()
+            except Exception:
+                from .cortex import NeuralBrainCortex
+
+                with Storage() as st:
+                    data = NeuralBrainCortex(get_settings(), st).research_codebase_cycle(
+                        force=True, topic=arg
+                    )
+            print(json.dumps(data, indent=2, ensure_ascii=False))
+            return
+        if action == "brief":
+            try:
+                resp = ipc_get(f"{base_url}/api/cortex/brief", headers=hdrs, timeout=15)
+                resp.raise_for_status()
+                data = resp.json()
+            except Exception:
+                from .cortex import NeuralBrainCortex
+
+                with Storage() as st:
+                    data = NeuralBrainCortex(get_settings(), st).generate_daily_brief(notify=False)
+            print(json.dumps(data, indent=2, ensure_ascii=False))
+            return
 
         try:
             resp = ipc_get(f"{base_url}/api/cortex", headers=hdrs, timeout=5)

@@ -3,19 +3,23 @@
 from __future__ import annotations
 
 import os
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import psutil
 
-from sysagent.evolve_safety import PROTECTED_CORE_MODULES, check_blast_radius
+from sysagent.evolve_safety import PROTECTED_CORE_MODULES, analyze_module_impact, check_blast_radius
 from sysagent.safety import (
     assess_tool_call,
     compute_dry_run_preview,
     is_auto_trust_allowed,
     neural_risk_note,
+    record_approval_decision,
 )
+from sysagent.storage import Storage
 
 
 class TestSafetyShellPolicies(unittest.TestCase):
@@ -159,6 +163,41 @@ class TestDryRunKillPreview(unittest.TestCase):
 
             unmatched = compute_dry_run_preview("run_command", {"command": "pkill -f nonexistent_proc_zzz"})
             self.assertIn("No running processes matching 'nonexistent_proc_zzz'", unmatched)
+
+    def test_rm_systemctl_and_pkg_impact_previews(self):
+        with tempfile.TemporaryDirectory() as td:
+            f = Path(td) / "sample.bin"
+            f.write_bytes(b"x" * 2048)
+            rm_prev = compute_dry_run_preview("run_command", {"command": f"rm -f {f}"})
+            self.assertIn("rm impact: 1 file(s), 0 dir(s)", rm_prev)
+            self.assertIn("KB", rm_prev)
+
+        fake_sub = SimpleNamespace(
+            stdout="ActiveState=active\nMainPID=1234\nMemoryCurrent=10485760\nRequiredBy=\nWantedBy=default.target\n"
+        )
+        with patch("subprocess.run", return_value=fake_sub):
+            svc_prev = compute_dry_run_preview("run_command", {"command": "systemctl --user restart sysagent"})
+            self.assertIn("Service sysagent: active (PID 1234", svc_prev)
+            self.assertIn("default.target", svc_prev)
+
+        pkg_prev = compute_dry_run_preview("run_command", {"command": "pacman -Rns vlc"})
+        self.assertIn("Package remove (pacman): vlc", pkg_prev)
+
+    def test_approval_history_memory_and_module_impact_analysis(self):
+        with tempfile.TemporaryDirectory() as td:
+            st = Storage(Path(td) / "safety_mem.db")
+            try:
+                record_approval_decision("run_command", {"command": "kill -9 1234"}, False, st)
+                record_approval_decision("run_command", {"command": "kill -15 5678"}, False, st)
+                note = neural_risk_note("run_command", {"command": "kill -9 9999"}, st, neural_engine=MagicMock())
+                self.assertIn("Past denials: you denied similar `kill` 2x before", note)
+            finally:
+                st.close()
+
+        impact = analyze_module_impact("safety.py")
+        self.assertEqual(impact["module"], "safety")
+        self.assertIn("agent", impact["direct_dependents"])
+        self.assertIn("test_safety.py", impact["affected_tests"])
 
 
 if __name__ == "__main__":

@@ -794,6 +794,17 @@ class SelfEvolver:
         if not blast_ok:
             await _log(f"[fail] {blast_msg}")
             return {"status": "skipped", "reason": "blast_radius_exceeded", "file": target_file.name}
+        try:
+            from .evolve_safety import analyze_module_impact
+
+            impact = analyze_module_impact(target_file.name, pkg_dir=PACKAGE_DIR)
+            if impact.get("direct_dependents") or impact.get("affected_tests"):
+                await _log(
+                    f"[impact] {target_file.name}: dependents={impact['direct_dependents'][:4]} "
+                    f"tests={impact['affected_tests'][:4]}"
+                )
+        except Exception:
+            pass
 
         def _extract_companions(
             src_parsed: dict[str, Any],

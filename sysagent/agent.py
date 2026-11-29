@@ -449,6 +449,12 @@ class AgentManager:
         pending = self.pending_approvals.pop(approval_id, None)
         if pending and not pending.future.done():
             pending.future.set_result(approved)
+            try:
+                from .safety import record_approval_decision
+
+                record_approval_decision(pending.tool_name, pending.arguments, approved, self.storage)
+            except Exception:
+                pass
             return True
         return False
 

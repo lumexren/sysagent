@@ -93,11 +93,20 @@ def build_brain_router(srv: Any) -> APIRouter:
     @router.post("/api/cortex/research")
     async def api_cortex_research(body: dict[str, Any] | None = None) -> dict[str, Any]:
         payload = body or {}
+        err_text = str(payload.get("error_text") or "").strip() or None
+        if err_text:
+            return await asyncio.to_thread(
+                srv.brain.cortex.research_recent_errors, True, err_text, 1
+            )
         topic = str(payload.get("topic") or "").strip() or None
         max_topics = max(1, min(5, int(payload.get("max_topics") or 2)))
         return await asyncio.to_thread(
             srv.brain.cortex.research_codebase_cycle, True, topic, max_topics
         )
+
+    @router.get("/api/cortex/brief")
+    async def api_cortex_brief() -> dict[str, Any]:
+        return await asyncio.to_thread(srv.brain.cortex.generate_daily_brief, False)
 
     @router.get("/api/cortex/hypotheses")
     async def api_cortex_hypotheses() -> dict[str, Any]:

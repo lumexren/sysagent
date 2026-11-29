@@ -46,11 +46,20 @@ def collect_top_state(base_url: str, headers: dict[str, str]) -> dict[str, Any]:
             events = ev.json().get("events", []) if ev.is_success else []
             sn = client.get("/api/snapshots", params={"limit": 5})
             snapshots = sn.json() if sn.is_success else {}
+            hyp = client.get("/api/cortex/hypotheses")
+            hyp_data = hyp.json() if hyp.is_success else {}
+            cx = client.get("/api/cortex")
+            cx_data = cx.json() if cx.is_success else {}
             return {
                 "online": True,
                 "status": status_data,
                 "events": events,
                 "snapshots": snapshots,
+                "cortex_mind": {
+                    "hypotheses": hyp_data.get("hypotheses", []),
+                    "working_memory": hyp_data.get("working_memory") or {},
+                    "cortex": cx_data,
+                },
             }
     except Exception:
         mem = psutil.virtual_memory()
@@ -141,6 +150,25 @@ def build_dashboard(state: dict[str, Any]) -> Layout:
     brain_tbl.add_row("GGUF Slots", f"P:{str(prim_slot)[:10]} | A:{str(aux_slot)[:10]}")
     brain_tbl.add_row("DPO / Twin / Flow", f"{dpo_pct}% | {twin_lbl} | {cortex_info.get('mode', 'normal')}")
 
+    cm = state.get("cortex_mind") or {}
+    wm = cm.get("working_memory") or {}
+    hyps = cm.get("hypotheses") or []
+    cx = cm.get("cortex") or {}
+    active_h = sum(1 for h in hyps if isinstance(h, dict) and h.get("status") == "pending")
+    conf_h = sum(1 for h in hyps if isinstance(h, dict) and h.get("status") == "confirmed")
+    last_res = cx.get("last_research") or {}
+    res_topics = [
+        str(x.get("topic") or "")
+        for x in (last_res.get("researched") or [])
+        if isinstance(x, dict) and x.get("topic")
+    ]
+    brain_tbl.add_row(
+        "Working Mem",
+        f"steps={wm.get('steps', 0)} | ema={float(wm.get('surprise_ema', 0.0) or 0.0):.2f} | cur={wm.get('curiosity_len', 0)}",
+    )
+    brain_tbl.add_row("Hypotheses", f"{active_h} active / {conf_h} confirmed")
+    brain_tbl.add_row("Web Research", ", ".join(res_topics[:2]) if res_topics else "idle")
+
     ev_tbl = Table(show_header=True, header_style="bold dim", box=None, expand=True)
     ev_tbl.add_column("Time", width=8, style="dim")
     ev_tbl.add_column("Source", width=12, style="cyan")
@@ -170,7 +198,7 @@ def build_dashboard(state: dict[str, Any]) -> Layout:
     layout = Layout()
     layout.split_column(
         Layout(Panel(hdr, border_style="bright_black"), size=3),
-        Layout(name="middle", size=9),
+        Layout(name="middle", size=12),
         Layout(name="bottom"),
     )
     layout["middle"].split_row(

@@ -1055,6 +1055,7 @@ def main() -> None:
     sub.add_parser("chat", help="Start interactive terminal chat")
     sub.add_parser("status", help="Show daemon and system status")
     sub.add_parser("digest", help="Show daily system & brain digest")
+    sub.add_parser("brief", help="Show Cortex daily system & cognitive health brief")
     doc_parser = sub.add_parser("doctor", help="Run health and configuration diagnostics (use --fix for autonomous repair)")
     doc_parser.add_argument("--fix", action="store_true", help="Run deep self-integrity audit and auto-repair")
     plug_parser = sub.add_parser("plugin", help="Manage user plugins (list/enable/disable/remove)")
@@ -1126,9 +1127,9 @@ def main() -> None:
     notif_parser.add_argument("notif_action", nargs="?", default="list", choices=["list", "test"])
     notif_parser.add_argument("notif_args", nargs="*", help="Optional message for test notification")
     notif_parser.add_argument("-n", "--limit", type=int, default=20)
-    cortex_parser = sub.add_parser("cortex", help="Neural+Brain Cortex: status, dream cycle, predictive heal, habits, flow")
-    cortex_parser.add_argument("cortex_action", nargs="?", default="status", choices=["status", "dream", "heal", "habits", "flow"])
-    cortex_parser.add_argument("cortex_arg", nargs="?", default=None, help="Optional flow mode (deep_focus|meeting_media|idle_maintenance|normal|auto)")
+    cortex_parser = sub.add_parser("cortex", help="Neural+Brain Cortex: status, dream cycle, predictive heal, habits, flow, think, research, brief")
+    cortex_parser.add_argument("cortex_action", nargs="?", default="status", choices=["status", "dream", "heal", "habits", "flow", "think", "research", "brief"])
+    cortex_parser.add_argument("cortex_arg", nargs="?", default=None, help="Optional flow mode or research topic")
     self_parser = sub.add_parser("self", help="Self-Autopsy, Self-Canary, Self-Calibration, Self-Profiler, Eval, Drift, Breakers, Quota, Twin, Blast, DPO, and Self-Skills")
     self_parser.add_argument("self_action", nargs="?", default="status", choices=["status", "canary", "calibrate", "profile", "autopsy", "skills", "eval", "drift", "breakers", "quota", "twin", "blast", "dpo"])
     self_parser.add_argument("self_target", nargs="?", default=None, help="Optional symbol or file target for blast radius analysis")
@@ -1148,7 +1149,7 @@ def main() -> None:
             filtered_argv.append(raw_argv[i])
             i += 1
 
-    if filtered_argv and filtered_argv[0] in {"serve", "chat", "status", "digest", "doctor", "plugin", "search", "events", "name", "quick", "fix", "hook", "resume", "brain", "evolve", "prompts", "local", "neural", "login", "logout", "export", "import", "top", "rollback", "mcp", "schedule", "notifications", "cortex", "self", "-h", "--help"}:
+    if filtered_argv and filtered_argv[0] in {"serve", "chat", "status", "digest", "brief", "doctor", "plugin", "search", "events", "name", "quick", "fix", "hook", "resume", "brain", "evolve", "prompts", "local", "neural", "login", "logout", "export", "import", "top", "rollback", "mcp", "schedule", "notifications", "cortex", "self", "-h", "--help"}:
         args = parser.parse_args(filtered_argv)
         if args.subcommand == "serve":
             import uvicorn
@@ -1282,6 +1283,8 @@ def main() -> None:
                 args.cortex_arg,
                 locale_override,
             )
+        elif args.subcommand == "brief":
+            _cmd_cortex(settings.base_url, "brief", None, locale_override)
         elif args.subcommand == "self":
             _cmd_self(settings.base_url, args.self_action, locale_override, args.self_target)
         return

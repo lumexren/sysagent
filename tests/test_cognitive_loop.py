@@ -18,6 +18,7 @@ from sysagent.config import Settings
 from sysagent.cortex import NeuralBrainCortex
 from sysagent.neural import NeuralEngine
 from sysagent.storage import Storage
+from sysagent.top import build_dashboard
 
 
 class CognitiveLoopTests(unittest.TestCase):
@@ -199,6 +200,106 @@ class CognitiveLoopTests(unittest.TestCase):
                 self.assertTrue(any(m["key"] == "codebase_concept:psutil" for m in memories))
                 distilled_txt = lm.DISTILLED_FILE.read_text(encoding="utf-8")
                 self.assertIn("self_codebase_research", distilled_txt)
+            finally:
+                lm.DATASET_DIR, lm.MODELS_DIR, lm.WEIGHTS_FILE, lm.DISTILLED_FILE, lm.LORA_TRAIN_FILE = (
+                    orig_ds,
+                    orig_m,
+                    orig_w,
+                    orig_df,
+                    orig_l,
+                )
+                srv.storage = orig_storage
+                srv.brain.storage = orig_brain_storage
+                srv.brain.cortex.storage = orig_cortex_storage
+                db.close()
+
+    def test_error_web_research_daily_brief_and_top_cortex_mind(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db = Storage(root / "err_brief.db")
+            orig_ds, orig_m, orig_w, orig_df, orig_l = (
+                lm.DATASET_DIR,
+                lm.MODELS_DIR,
+                lm.WEIGHTS_FILE,
+                lm.DISTILLED_FILE,
+                lm.LORA_TRAIN_FILE,
+            )
+            orig_storage = srv.storage
+            orig_brain_storage = srv.brain.storage
+            orig_cortex_storage = srv.brain.cortex.storage
+            try:
+                lm.DATASET_DIR = root / "dataset"
+                lm.MODELS_DIR = root / "models"
+                lm.WEIGHTS_FILE = lm.MODELS_DIR / "local_mind_weights.json"
+                lm.DISTILLED_FILE = lm.DATASET_DIR / "distilled_turns.jsonl"
+                lm.LORA_TRAIN_FILE = lm.DATASET_DIR / "lora_chatml.txt"
+                srv.storage = db
+                srv.brain.storage = db
+                srv.brain.cortex.storage = db
+
+                def _fake_exec(name: str, arguments: dict, **_kwargs):
+                    if name == "web_search":
+                        return json.dumps(
+                            {
+                                "query": arguments["query"],
+                                "results": [
+                                    {
+                                        "title": "systemd Failed to start service fix",
+                                        "url": "https://wiki.archlinux.org/title/Systemd",
+                                    }
+                                ],
+                            }
+                        )
+                    if name == "fetch_url":
+                        return json.dumps({"content": "Check ExecStart path and journalctl --user -xeu service."})
+                    return "{}"
+
+                fake_watcher = SimpleNamespace(
+                    current_context="normal",
+                    get_events=lambda limit=25: [
+                        {"category": "systemd", "severity": "error", "message": "Failed to start foo.service"}
+                    ],
+                    get_health_snapshot=lambda: {"cpu_percent": 15.0, "ram_percent": 40.0},
+                )
+                cortex = NeuralBrainCortex(Settings(), db, watcher=fake_watcher)
+                with (
+                    patch("sysagent.tools.execute_tool", side_effect=_fake_exec),
+                    patch.dict(os.environ, {"SYSAGENT_TESTING": "1"}),
+                ):
+                    err_res = cortex.research_recent_errors(force=True, max_errors=1)
+                    self.assertEqual(err_res["status"], "ok")
+                    self.assertEqual(err_res["count"], 1)
+
+                    client = TestClient(srv.create_app())
+                    r_err = client.post(
+                        "/api/cortex/research",
+                        json={"error_text": "2026-11-29 10:00:00 segfault at 0xdeadbeef pid=42"},
+                    )
+                    self.assertEqual(r_err.status_code, 200)
+                    self.assertEqual(r_err.json()["status"], "ok")
+
+                    r_brief = client.get("/api/cortex/brief")
+                    self.assertEqual(r_brief.status_code, 200)
+                    self.assertEqual(r_brief.json()["status"], "ok")
+                    self.assertIn("summary", r_brief.json())
+
+                lessons = db.list_lessons(limit=10)
+                self.assertTrue(any(l["context"] == "error_web_research" for l in lessons))
+
+                layout = build_dashboard(
+                    {
+                        "online": True,
+                        "status": {"agent_name": "SysAgent", "model": "local-mind", "health": {}},
+                        "events": [],
+                        "snapshots": {},
+                        "cortex_mind": {
+                            "working_memory": {"steps": 4, "surprise_ema": 0.42, "curiosity_len": 2},
+                            "hypotheses": [{"status": "pending"}, {"status": "confirmed"}],
+                            "cortex": {"last_research": {"researched": [{"topic": "psutil"}]}},
+                        },
+                    }
+                )
+                self.assertIsNotNone(layout)
             finally:
                 lm.DATASET_DIR, lm.MODELS_DIR, lm.WEIGHTS_FILE, lm.DISTILLED_FILE, lm.LORA_TRAIN_FILE = (
                     orig_ds,

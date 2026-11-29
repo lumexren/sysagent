@@ -41,6 +41,9 @@ class NeuralBrainCortex:
         self.last_monologue: dict[str, Any] | None = None
         self._last_research_ts: float = 0.0
         self.last_research: dict[str, Any] = {}
+        self._last_error_research_ts: float = 0.0
+        self.last_error_research: dict[str, Any] = {}
+        self.last_brief: dict[str, Any] = {}
         self.last_flow: dict[str, Any] = {
             "mode": "normal",
             "suppress_low_priority": False,
@@ -460,6 +463,10 @@ class NeuralBrainCortex:
             "timestamp": datetime.now().isoformat(timespec="seconds"),
         }
         self.last_dream = report
+        try:
+            self.generate_daily_brief(notify=False)
+        except Exception:
+            pass
         self.storage.add_brain_thought(
             "dream",
             95,
@@ -672,6 +679,10 @@ class NeuralBrainCortex:
                 eng.sync_associative_memory()
             except Exception:
                 pass
+        try:
+            self.research_recent_errors(force=False, max_errors=1)
+        except Exception:
+            pass
 
         self._save_hypotheses(hypotheses)
         self._last_monologue_ts = now
@@ -717,6 +728,163 @@ class NeuralBrainCortex:
             )
         return res
 
+    def research_recent_errors(
+        self,
+        force: bool = False,
+        error_text: str | None = None,
+        max_errors: int = 1,
+    ) -> dict[str, Any]:
+        """Autonomously research recurring watcher/runtime errors on the web and store fixes."""
+        from .local_mind import LocalMind
+
+        explicit = str(error_text or "").strip()
+        if explicit:
+            res = LocalMind(self.storage).research_error_signature(explicit)
+            self.last_error_research = res
+            if res.get("status") == "ok":
+                self.storage.add_brain_thought(
+                    "error_research",
+                    84,
+                    f"Error researched: {str(res.get('signature') or '')[:140]}",
+                )
+            return res
+
+        now = time.monotonic()
+        if not force:
+            if os.environ.get("SYSAGENT_TESTING") == "1":
+                return {"status": "skipped", "reason": "testing"}
+            if (now - self._last_error_research_ts) < 21600.0:
+                return {"status": "cooldown", "last_error_research": self.last_error_research}
+            if not self.last_flow.get("allow_heavy_background", True):
+                return {"status": "deferred", "reason": self.last_flow.get("mode", "focus")}
+
+        events: list[dict[str, Any]] = []
+        if self.watcher is not None and hasattr(self.watcher, "get_events"):
+            try:
+                events = [e for e in self.watcher.get_events(limit=25) if isinstance(e, dict)]
+            except Exception:
+                events = []
+
+        candidates: list[str] = []
+        for ev in events:
+            msg = str(ev.get("message") or "").strip()
+            cat = str(ev.get("category") or ev.get("source") or "").lower()
+            sev = str(ev.get("severity") or "").lower()
+            low = msg.lower()
+            if msg and (
+                sev == "error"
+                or cat in {"error", "crash", "systemd", "alert"}
+                or any(tok in low for tok in ("failed", "traceback", "exception", "segfault", "oom"))
+            ):
+                candidates.append(msg)
+
+        if not candidates:
+            return {"status": "no_errors", "researched": [], "count": 0}
+
+        mind = LocalMind(self.storage)
+        researched: list[dict[str, Any]] = []
+        for msg in candidates[: max(1, min(3, int(max_errors)))]:
+            out = mind.research_error_signature(msg)
+            if out.get("status") == "ok":
+                researched.append(out)
+
+        self._last_error_research_ts = now
+        summary = {"status": "ok", "researched": researched, "count": len(researched)}
+        self.last_error_research = summary
+        if researched:
+            self.storage.add_brain_thought(
+                "error_research",
+                84,
+                f"Auto-researched {len(researched)} watcher error(s)",
+            )
+        return summary
+
+    def generate_daily_brief(self, notify: bool = False) -> dict[str, Any]:
+        """Generate a concise system & cognitive health brief (failed units, cache size, lessons)."""
+        import subprocess
+        from pathlib import Path
+
+        failed_units: list[str] = []
+        try:
+            proc = subprocess.run(
+                ["systemctl", "--user", "--failed", "--no-legend", "--plain"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+            )
+            for ln in proc.stdout.splitlines():
+                parts = ln.strip().split()
+                if parts:
+                    failed_units.append(parts[0])
+        except Exception:
+            failed_units = []
+
+        cache_mb = 0.0
+        cache_dir = Path.home() / ".cache"
+        try:
+            if cache_dir.is_dir():
+                scanned = 0
+                total_b = 0
+                for sub in cache_dir.iterdir():
+                    if sub.is_file():
+                        total_b += sub.stat().st_size
+                    elif sub.is_dir():
+                        for f in sub.rglob("*"):
+                            scanned += 1
+                            if scanned > 400:
+                                break
+                            if f.is_file():
+                                try:
+                                    total_b += f.stat().st_size
+                                except OSError:
+                                    pass
+                cache_mb = round(total_b / (1024 * 1024), 1)
+        except Exception:
+            cache_mb = 0.0
+
+        hyps = self._load_hypotheses()
+        confirmed_hyps = sum(1 for h in hyps if h.get("status") == "confirmed")
+        lessons = self.storage.list_lessons(limit=10)
+        web_lessons = sum(
+            1 for l in lessons if l.get("context") in {"codebase_web_research", "error_web_research"}
+        )
+
+        brief_text = (
+            f"Failed units: {len(failed_units)} ({', '.join(failed_units[:3]) or 'none'}) | "
+            f"~/.cache sample: {cache_mb:.1f} MB | "
+            f"Confirmed hypotheses: {confirmed_hyps} | Web lessons: {web_lessons}"
+        )
+        brief = {
+            "status": "ok",
+            "failed_units": failed_units[:10],
+            "cache_sample_mb": cache_mb,
+            "confirmed_hypotheses": confirmed_hyps,
+            "active_hypotheses": sum(1 for h in hyps if h.get("status") == "pending"),
+            "web_lessons": web_lessons,
+            "last_dream": self.last_dream,
+            "summary": brief_text,
+            "timestamp": datetime.now().isoformat(timespec="seconds"),
+        }
+        self.last_brief = brief
+        try:
+            self.storage.set_memory("last_daily_brief", json.dumps(brief, ensure_ascii=False))
+        except Exception:
+            pass
+
+        if notify and self.watcher is not None and hasattr(self.watcher, "_send_desktop_notification"):
+            flow = self.last_flow or {}
+            if not flow.get("suppress_low_priority"):
+                try:
+                    self.watcher._send_desktop_notification(
+                        "SysAgent — Daily System Brief",
+                        brief_text[:240],
+                        urgency="low",
+                        category="brief",
+                    )
+                except Exception:
+                    pass
+        return brief
+
     def tick(self) -> dict[str, Any]:
         """Run one lightweight Cortex cycle (Flow -> Predictive Healer -> Dream -> Monologue -> Habit Copilot)."""
         flow = self.evaluate_flow_state()
@@ -739,6 +907,8 @@ class NeuralBrainCortex:
             "last_dream": self.last_dream,
             "last_monologue": self.last_monologue,
             "last_research": self.last_research,
+            "last_error_research": self.last_error_research,
+            "last_brief": self.last_brief,
             "hypotheses": self._load_hypotheses(),
             "habit_suggestions": self.suggest_habit_automations(notify=False),
         }

@@ -528,6 +528,168 @@ def _describe_kill_targets(cmd: str) -> str:
     return ""
 
 
+def _fmt_bytes(n: int) -> str:
+    val = float(max(0, int(n)))
+    for unit in ("B", "KB", "MB", "GB"):
+        if val < 1024.0 or unit == "GB":
+            return f"{val:.0f} {unit}" if unit == "B" else f"{val:.1f} {unit}"
+        val /= 1024.0
+    return f"{val:.1f} GB"
+
+
+def _describe_shell_impact(cmd: str) -> str:
+    """Provide rich live previews for kill, file-mutating, systemctl, and package commands."""
+    kill_preview = _describe_kill_targets(cmd)
+    if kill_preview:
+        return kill_preview
+
+    from pathlib import Path
+    import glob
+    import re
+    import subprocess
+
+    segments = [s.strip() for s in re.split(r"\s*(?:&&|\|\||;)\s*", cmd) if s.strip()]
+    for seg_str in segments:
+        try:
+            tokens = shlex.split(seg_str)
+        except ValueError:
+            tokens = seg_str.split()
+        if not tokens:
+            continue
+
+        idx = 0
+        while idx < len(tokens) and Path(tokens[idx]).name in ("sudo", "doas"):
+            idx += 1
+            while idx < len(tokens) and tokens[idx].startswith("-"):
+                flag = tokens[idx]
+                idx += 1
+                if flag in ("-u", "-g", "-C", "-h", "-p") and idx < len(tokens):
+                    idx += 1
+        if idx >= len(tokens):
+            continue
+
+        prog = Path(tokens[idx]).name
+        args = tokens[idx + 1 :]
+
+        if prog in ("rm", "mv", "chmod", "chown"):
+            non_flags = [a for a in args if not a.startswith("-")]
+            if prog in ("chmod", "chown") and len(non_flags) >= 2:
+                non_flags = non_flags[1:]
+            targets: list[Path] = []
+            for tok in non_flags:
+                expanded = str(Path(tok).expanduser())
+                hits = glob.glob(expanded)
+                if hits:
+                    targets.extend(Path(h) for h in hits[:20])
+                elif Path(expanded).exists():
+                    targets.append(Path(expanded))
+            if targets:
+                n_files = 0
+                n_dirs = 0
+                total_bytes = 0
+                scanned = 0
+                for tp in targets:
+                    try:
+                        if tp.is_symlink() or tp.is_file():
+                            n_files += 1
+                            total_bytes += tp.stat().st_size
+                        elif tp.is_dir():
+                            n_dirs += 1
+                            for sub in tp.rglob("*"):
+                                scanned += 1
+                                if scanned > 500:
+                                    break
+                                if sub.is_file():
+                                    n_files += 1
+                                    try:
+                                        total_bytes += sub.stat().st_size
+                                    except OSError:
+                                        pass
+                    except OSError:
+                        continue
+                names = [p.name or str(p) for p in targets[:4]]
+                more = f" (+{len(targets) - 4} more)" if len(targets) > 4 else ""
+                return (
+                    f"{prog} impact: {n_files} file(s), {n_dirs} dir(s) ({_fmt_bytes(total_bytes)}) — "
+                    + ", ".join(names)
+                    + more
+                )
+
+        if prog == "systemctl":
+            is_user = "--user" in args
+            sub_acts = {"stop", "restart", "disable", "mask", "kill", "reload", "try-restart"}
+            action = next((a for a in args if a in sub_acts), "")
+            units = [a for a in args if not a.startswith("-") and a not in sub_acts]
+            if action and units:
+                unit_notes: list[str] = []
+                for unit in units[:3]:
+                    try:
+                        uflag = ["--user"] if is_user else []
+                        proc = subprocess.run(
+                            [
+                                "systemctl",
+                                *uflag,
+                                "show",
+                                unit,
+                                "-p",
+                                "ActiveState",
+                                "-p",
+                                "MainPID",
+                                "-p",
+                                "MemoryCurrent",
+                                "-p",
+                                "RequiredBy",
+                                "-p",
+                                "WantedBy",
+                            ],
+                            capture_output=True,
+                            text=True,
+                            timeout=2,
+                        )
+                        props: dict[str, str] = {}
+                        for ln in proc.stdout.splitlines():
+                            if "=" in ln:
+                                k, v = ln.split("=", 1)
+                                props[k.strip()] = v.strip()
+                        state = props.get("ActiveState") or "unknown"
+                        pid = props.get("MainPID") or "0"
+                        mem_raw = props.get("MemoryCurrent") or ""
+                        mem_txt = ""
+                        if mem_raw.isdigit() and int(mem_raw) > 0:
+                            mem_txt = f", {_fmt_bytes(int(mem_raw))}"
+                        deps = " ".join(
+                            x for x in (props.get("RequiredBy", ""), props.get("WantedBy", "")) if x
+                        ).strip()
+                        dep_txt = f", deps: {deps[:45]}" if deps else ""
+                        unit_notes.append(f"Service {unit}: {state} (PID {pid}{mem_txt}){dep_txt}")
+                    except Exception:
+                        unit_notes.append(f"Service {unit}: {action}")
+                if unit_notes:
+                    return "; ".join(unit_notes)
+
+        if prog in ("pacman", "apt", "apt-get", "dnf", "pip", "pip3"):
+            pkgs = [a for a in args if not a.startswith("-")]
+            action = "install"
+            if prog in ("pip", "pip3"):
+                if pkgs and pkgs[0] in ("install", "uninstall", "download"):
+                    action = pkgs[0]
+                    pkgs = pkgs[1:]
+            elif prog == "pacman":
+                if any(a.startswith("-R") for a in args):
+                    action = "remove"
+                elif any("u" in a for a in args if a.startswith("-S")):
+                    action = "upgrade"
+            else:
+                if pkgs and pkgs[0] in ("install", "remove", "purge", "autoremove", "upgrade", "update"):
+                    action = pkgs[0]
+                    pkgs = pkgs[1:]
+            if pkgs:
+                more = f" (+{len(pkgs) - 6} more)" if len(pkgs) > 6 else ""
+                return f"Package {action} ({prog}): {', '.join(pkgs[:6])}{more}"
+
+    return ""
+
+
 def compute_dry_run_preview(tool_name: str, arguments: dict[str, Any]) -> str:
     """Compute a lightweight impact preview (dry-run) for an approval-gated tool call."""
     from pathlib import Path
@@ -559,9 +721,9 @@ def compute_dry_run_preview(tool_name: str, arguments: dict[str, Any]) -> str:
 
     if tool_name == "run_command":
         cmd = str(arguments.get("command", "")).strip()
-        kill_preview = _describe_kill_targets(cmd)
-        if kill_preview:
-            return kill_preview
+        shell_preview = _describe_shell_impact(cmd)
+        if shell_preview:
+            return shell_preview
         try:
             tokens = shlex.split(cmd)
         except ValueError:
@@ -681,15 +843,95 @@ def _get_cached_neural_engine(storage: Any) -> Any:
         return NeuralEngine(storage)
 
 
+def _approval_signature(tool_name: str, arguments: dict[str, Any]) -> str:
+    """Normalize a tool call into a compact signature for adaptive approval memory."""
+    if tool_name != "run_command":
+        return str(tool_name)
+    cmd = str(arguments.get("command", "")).strip()
+    try:
+        tokens = shlex.split(cmd)
+    except ValueError:
+        tokens = cmd.split()
+    from pathlib import Path
+
+    idx = 0
+    while idx < len(tokens) and Path(tokens[idx]).name in ("sudo", "doas"):
+        idx += 1
+        while idx < len(tokens) and tokens[idx].startswith("-"):
+            idx += 1
+    if idx >= len(tokens):
+        return "run_command"
+    prog = Path(tokens[idx]).name
+    rest = [t for t in tokens[idx + 1 :] if not t.startswith("-")]
+    if prog in ("systemctl", "git", "pip", "pip3", "apt", "apt-get", "dnf") and rest:
+        return f"{prog} {rest[0]}"
+    return prog
+
+
+def record_approval_decision(
+    tool_name: str,
+    arguments: dict[str, Any],
+    approved: bool,
+    storage: Any,
+) -> None:
+    """Persist user approve/deny decisions so future prompts can surface past rejections."""
+    if storage is None:
+        return
+    try:
+        import json
+        from datetime import datetime
+
+        sig = _approval_signature(tool_name, arguments)
+        raw = storage.get_memory("approval_history")
+        history: dict[str, dict[str, Any]] = json.loads(raw) if raw else {}
+        if not isinstance(history, dict):
+            history = {}
+        entry = history.get(sig)
+        if not isinstance(entry, dict):
+            entry = {"approved": 0, "denied": 0}
+        key = "approved" if approved else "denied"
+        entry[key] = int(entry.get(key, 0) or 0) + 1
+        entry["last_ts"] = datetime.now().isoformat(timespec="seconds")
+        history[sig] = entry
+        if len(history) > 100:
+            oldest = sorted(history.items(), key=lambda kv: str(kv[1].get("last_ts", "")))[: len(history) - 100]
+            for k, _ in oldest:
+                history.pop(k, None)
+        storage.set_memory("approval_history", json.dumps(history, ensure_ascii=False))
+        if not approved:
+            storage.set_memory(
+                f"approval_denied:{sig}",
+                f"User previously denied `{sig}` ({entry['denied']}x)",
+            )
+    except Exception as exc:
+        logger.debug("record_approval_decision failed: %s", exc)
+
+
 def neural_risk_note(
     tool_name: str,
     arguments: dict[str, Any],
     storage: Any,
     neural_engine: Any = None,
 ) -> str:
-    """Query NeuralEngine associative memory for past failure/immunity warnings related to this tool call."""
+    """Query NeuralEngine associative memory and approval history for risk warnings."""
     if storage is None and neural_engine is None:
         return ""
+    notes: list[str] = []
+    if storage is not None:
+        try:
+            import json
+
+            raw = storage.get_memory("approval_history")
+            if raw:
+                history = json.loads(raw)
+                sig = _approval_signature(tool_name, arguments)
+                entry = history.get(sig) if isinstance(history, dict) else None
+                if isinstance(entry, dict) and int(entry.get("denied", 0) or 0) >= 1:
+                    cnt = int(entry["denied"])
+                    notes.append(f"Past denials: you denied similar `{sig}` {cnt}x before")
+        except Exception as exc:
+            logger.debug("approval_history lookup failed for %s: %s", tool_name, exc)
+
     try:
         import json
 
@@ -700,10 +942,11 @@ def neural_risk_note(
             key = str(h.get("key") or "").lower()
             act = float(h.get("activation", 0.0) or 0.0)
             if act >= 0.55 and any(k in key for k in ("immunity", "failed", "rollback", "regressed")):
-                return f"Neural warning ({act:.2f}): {str(h.get('text') or '')[:140]}"
+                notes.append(f"Neural warning ({act:.2f}): {str(h.get('text') or '')[:140]}")
+                break
     except Exception as exc:
         logger.debug("neural_risk_note lookup failed for %s: %s", tool_name, exc)
-    return ""
+    return " | ".join(notes)
 
 
 def is_auto_trust_allowed(tool_name: str, arguments: dict[str, Any]) -> bool:
