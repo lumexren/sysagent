@@ -72,7 +72,7 @@ class SystemWatcher:
         self._dbus: DbusEventWatcher | None = None
         self._realtime_events_count: int = 0
         self._realtime_debounce: dict[int, float] = {}
-        self._last_slow_check_ts: float = 0.0
+        self._last_slow_check_ts: float = -1e9
         self._slow_check_interval_sec: float = 45.0
         from .notification import NotificationCenter
 
