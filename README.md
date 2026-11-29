@@ -28,6 +28,9 @@
 - **CognitiveBrain** - Evaluates notable events, runs predictive pre-emption, validates autonomous actions via dry-run & post-action impact checks, and dynamically learns multilingual intent cues
 - **SelfEvolver** - AST-guided code inspection, Ruff lint gate, isolated staging tests, A/B latency benchmarking, blast-radius guard, and automatic Git checkpoints
 - **LocalMind & GGUF Cascade** - Local distillation, LoRA role adapters, shadow evaluation arena, and isolated `llama-server` subprocess execution with automatic idle RAM/VRAM cleanup
+- **Warm Persistent ACP Transport** - Long-lived `agy acp --stdio` JSON-RPC 2.0 session with delta-only multi-turn prompts, non-blocking `session/cancel`, idle auto-unload, and `agy -p` fallback
+- **Zero-Polling Realtime Event Bus** - Pure-Python Linux `inotify` (`libc`) and D-Bus signal listeners (`UPower`, `NetworkManager`, `systemd1`) driving instant `file_created`, `file_modified`, and `dbus_event` automations
+- **Context-Aware Desktop Quick Launcher** - Global shortcut launcher (`sysagent quick`) capturing active window + primary selection across `rofi`/`wofi`/`fuzzel`/`kdialog`/`zenity` with `!explain`, `!translate`, `!fix-sel`, and `!clip` shorthands
 - **Smart Safety & Undo** - Auto-approves read-only tools, prompts on mutations with dry-run previews + Neural risk warnings, and records reversible file/config backups
 
 ## Architecture
@@ -44,6 +47,11 @@
 | **Notifications** | [`notification.py`](sysagent/notification.py) | Centralized `NotificationCenter` with Brain/Neural gating, dedup, and bidirectional chat↔toast approval sync |
 | **Snapshots** | [`snapshots.py`](sysagent/snapshots.py) | Unified file/audit, config, and self-evolve snapshot management & rollback |
 | **MCP Server** | [`mcp_server.py`](sysagent/mcp_server.py) | Zero-dependency stdio JSON-RPC 2.0 Model Context Protocol server |
+| **ACP Client** | [`agy_acp.py`](sysagent/agy_acp.py) | Persistent warm `agy acp` stdio transport, streaming, `session/cancel`, idle reaper |
+| **Event Bus** | [`event_bus.py`](sysagent/event_bus.py) | Zero-polling Linux `inotify` & D-Bus realtime event watchers |
+| **Desktop Context** | [`desktop_context.py`](sysagent/desktop_context.py) | Active window, primary selection, clipboard capture & `rofi`/`wofi`/`fuzzel`/`kdialog`/`zenity` launcher |
+| **Tool Registry** | [`tool_registry.py`](sysagent/tool_registry.py) | Declarative `@register_tool` unifying dispatch, safety, and `ToolCache` metadata |
+| **API Routers** | [`routes_brain.py`](sysagent/routes_brain.py), [`routes_self.py`](sysagent/routes_self.py) | Modular FastAPI routers for brain/memory/search and evolve/self-guard/local/neural |
 | **Storage** | [`storage.py`](sysagent/storage.py) | SQLite WAL + FTS5 full-text search, audit log, knowledge graph, learned cues |
 
 ## Installation
@@ -84,6 +92,7 @@ GEMINI_API_KEY=your_api_key_here
 | Command | Description |
 |:--------|:------------|
 | `sysagent chat` | Interactive terminal chat (`/model`, `/paste`, `/resume`, `/doctor`, `/digest`) |
+| `sysagent quick [--prompt "!explain"] [--no-context]` | Context-aware desktop launcher capturing active window + highlighted text |
 | `sysagent top [--once] [-n 1.5]` | Live Rich terminal dashboard showing CPU/RAM/Disk/GPU, Brain, Evolve, events, and snapshots |
 | `sysagent status` | Rich grid overview of daemon, host/GPU, models/RPD, Brain, Evolve, and NeuralEngine |
 | `sysagent rollback [list\|file\|config\|evolve] [id]` | List or restore file/batch, config, or SelfEvolver snapshots |
@@ -91,7 +100,7 @@ GEMINI_API_KEY=your_api_key_here
 | `sysagent notifications [list\|test]` | Inspect recent desktop notifications (including Brain/Neural suppressions) or send a test toast |
 | `sysagent local [status\|train\|distill\|download\|bench\|test]` | Manage local GGUF specialist ensemble and run hardware `tok/s` benchmarks |
 | `sysagent mcp` | Run SysAgent as a stdio MCP (Model Context Protocol) server |
-| `sysagent doctor` | Diagnostics for daemon API, systemd unit, SQLite DB, NeuralEngine, GGUF models, disk, and Ruff |
+| `sysagent doctor [--fix]` | Diagnostics (and autonomous repair) for daemon API, systemd unit, SQLite DB, NeuralEngine, GGUF models, disk, and Ruff |
 | `sysagent digest` | Render the daily system and Brain digest |
 | `sysagent neural [status\|train\|pulse]` | Inspect NeuralEngine metrics, retrain, or run a live query `pulse` |
 | `sysagent brain [status\|think\|rules\|log]` | View Brain state, learned rules, and recent autonomous decisions |
@@ -141,7 +150,8 @@ GEMINI_API_KEY=your_api_key_here
 - `undo_batch_actions`: Revert all file modifications and trashed files from the most recent multi-step turn/batch (or a specific batch_id) in reverse order.
 - `list_processes`: List top running processes sorted by CPU or memory usage.
 - `list_systemd_units`: List running or failed systemd service units.
-- `inspect_self_component`: Inspect SysAgent's own internal components: 'brain' (recent thoughts, learned rules, pending questions), 'neural' (NeuralEngine weights, accuracy, synapses, world forecast, optional pulse), 'evolve' (self-evolution proposals & outcomes), 'local_mind' (shadow eval, coverage, roadmap), or 'all'.
+- `inspect_self_component`: Inspect SysAgent's live internal runtime components: 'prompts' (PromptRegistry active versions, prompt evolution history, win/loss metrics, reasons), 'brain' (recent thoughts, rules, questions), 'cortex' (Flow Guardian, Dream Cycle, Predictive Healer, Habit Copilot), 'neural' (NeuralEngine accuracy, world forecast, pulse), 'evolve' (proposals & outcomes), 'local_mind' (warm GGUF model, backend, calibration, VRAM, vision readiness), 'guard' (SelfGuard canary, eval gate, drift, circuit breakers, quota), 'notifications', 'checkpoints' (cross-session semantic checkpoints), 'codebase' (live SysAgent Python modules & git commits), or 'all'. Call this for ANY question about SysAgent's own prompts, internal state, thoughts, rules, evolution, models, guard, checkpoints, or modules — regardless of the user's current working directory.
+- `switch_model`: Switch the active AI model for the current chat session (and optionally persist as default). Supported aliases: 'local' / 'local-mind' (local GGUF specialist ensemble), 'neon' (gemini-4-neon), 'argon' (gemini-4-argon), 'hydrogen' (gemini-4-hydrogen), 'flash' (gemini-3.8-flash), 'lite' (gemini-3.5-flash-lite), or 'auto'.
 <!-- AUTO_CAPABILITIES_END -->
 
 ---
