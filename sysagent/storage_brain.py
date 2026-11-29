@@ -145,6 +145,51 @@ class _BrainStorageMixin:
             )
             return cur.rowcount > 0
 
+    def decay_and_prune_brain_rules(
+        self, stale_days: int = 30, decay_step: int = 5, min_confidence: int = 35
+    ) -> dict[str, int]:
+        """Decay confidence of rules unused for `stale_days` and prune low-confidence one-offs."""
+        with self._lock, self._connect() as conn:
+            cur_dec = conn.execute(
+                """
+                UPDATE brain_rules
+                SET confidence = MAX(0, confidence - ?)
+                WHERE (julianday('now', 'localtime') - julianday(updated_at)) >= ?
+                """,
+                (int(decay_step), float(stale_days)),
+            )
+            cur_del = conn.execute(
+                "DELETE FROM brain_rules WHERE confidence < ? AND hits <= 1",
+                (int(min_confidence),),
+            )
+            return {"decayed": int(cur_dec.rowcount or 0), "pruned": int(cur_del.rowcount or 0)}
+
+    def penalize_matching_brain_rule(self, text: str, delta: int = -15) -> int | None:
+        """Lower confidence of the first learned rule matching `text` without incrementing hits."""
+        low = (text or "").lower()
+        if not low:
+            return None
+        for r in self.list_brain_rules():
+            pat = str(r.get("pattern", "")).lower()
+            matched = bool(pat and pat in low)
+            if not matched:
+                words = {w.strip(".,?!:;()[]\"'") for w in pat.replace("_", " ").split() if len(w) >= 4}
+                matched = len(words) >= 2 and sum(1 for w in words if w in low) >= 2
+            if matched:
+                rid = int(r["id"])
+                with self._lock, self._connect() as conn:
+                    conn.execute(
+                        """
+                        UPDATE brain_rules
+                        SET confidence = MIN(100, MAX(0, confidence + ?)),
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (int(delta), _now_iso(), rid),
+                    )
+                return rid
+        return None
+
     def decay_stale_rules(self, stale_days: int = 14, delta: int = 2) -> int:
         with self._lock, self._connect() as conn:
             cur = conn.execute(

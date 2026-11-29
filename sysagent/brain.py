@@ -58,6 +58,7 @@ class CognitiveBrain:
         self._consecutive_ignores: int = 0
         self._cooldown_until: float = 0.0
         self._last_cue_refresh: float = 0.0
+        self._last_rule_decay_ts: float = 0.0
         from .cortex import NeuralBrainCortex
 
         self.cortex = NeuralBrainCortex(settings, storage, watcher=watcher, brain=self)
@@ -128,6 +129,15 @@ class CognitiveBrain:
             allowed_q, q_reason = get_quota_governor().allow_background("brain")
             if not allowed_q:
                 return {"status": "deferred", "reason": q_reason}
+
+        try:
+            self.storage.expire_stale_brain_questions(max_age_hours=48)
+            now_m = time.monotonic()
+            if (now_m - self._last_rule_decay_ts) >= 21600.0:
+                self._last_rule_decay_ts = now_m
+                self.storage.decay_and_prune_brain_rules()
+        except Exception:
+            pass
 
         events = self.watcher.get_events(limit=15)
         notable = [
@@ -231,35 +241,16 @@ class CognitiveBrain:
             locale=loc,
         )
 
-        try:
-            if (
-                not force
-                and not any(e.get("severity") == "critical" for e in notable)
-                and type(self.agent._get_client()).__name__ in {"AgyCliClient", "LocalMindClient"}
-            ):
-                from .local_mind import LocalMind, find_gguf_model
-
-                if find_gguf_model("reasoning", strict=True):
-                    loc_txt = await asyncio.to_thread(
-                        LocalMind(self.storage).run_gguf_inference,
-                        prompt,
-                        sys_inst,
-                        "reasoning",
-                    )
-                    if loc_txt:
-                        loc_p = _extract_json(loc_txt)
-                        loc_dec = str(loc_p.get("decision", "")).lower()
-                        loc_conf = int(loc_p.get("confidence", 0) or 0)
-                        if loc_dec == "ignore" and loc_conf >= 80:
-                            self._last_seen_signature = sig
-                            self._consecutive_ignores = min(4, self._consecutive_ignores + 1)
-                            loc_thought = str(loc_p.get("thought") or "Routine event ignored locally.")
-                            self.storage.add_brain_thought("ignore", loc_conf, f"[local:reasoning] {loc_thought}")
-                            return {"status": "ok", "decision": "ignore", "confidence": loc_conf, "source": "local_reasoning"}
-        except Exception:
-            pass
-
         fast_rule = self.storage.match_fast_action_rule(sig) if not force else None
+        resolved_locally = False
+        decision = "ignore"
+        confidence = 50
+        thought = ""
+        action_prompt: Any = None
+        matched_rule_id: Any = None
+        question: Any = None
+        suggested_rule: Any = None
+
         if fast_rule:
             self._last_seen_signature = sig
             decision = "act"
@@ -267,9 +258,68 @@ class CognitiveBrain:
             thought = f"[fast-path rule #{fast_rule['id']}] {fast_rule.get('pattern', '')}"
             action_prompt = str(fast_rule.get("action_policy", ""))
             matched_rule_id = fast_rule["id"]
-            question = None
-            suggested_rule = None
         else:
+            try:
+                if (
+                    not force
+                    and not any(e.get("severity") == "critical" for e in notable)
+                    and type(self.agent._get_client()).__name__ in {"AgyCliClient", "LocalMindClient"}
+                ):
+                    from .local_mind import LocalMind, find_gguf_model
+
+                    if find_gguf_model("reasoning", strict=True):
+                        loc_txt = await asyncio.to_thread(
+                            LocalMind(self.storage).run_gguf_inference,
+                            prompt,
+                            sys_inst,
+                            "reasoning",
+                        )
+                        if loc_txt:
+                            loc_p = _extract_json(loc_txt)
+                            loc_dec = str(loc_p.get("decision", "")).lower()
+                            try:
+                                loc_conf = int(loc_p.get("confidence", 0) or 0)
+                            except (ValueError, TypeError):
+                                loc_conf = 0
+                            loc_thought = str(loc_p.get("thought") or "")
+                            if loc_dec == "ignore" and loc_conf >= 80:
+                                self._last_seen_signature = sig
+                                self._consecutive_ignores = min(4, self._consecutive_ignores + 1)
+                                self.storage.add_brain_thought(
+                                    "ignore",
+                                    loc_conf,
+                                    f"[local:reasoning] {loc_thought or 'Routine event ignored locally.'}",
+                                )
+                                return {
+                                    "status": "ok",
+                                    "decision": "ignore",
+                                    "confidence": loc_conf,
+                                    "source": "local_reasoning",
+                                }
+                            if (
+                                loc_dec == "act"
+                                and loc_conf >= self.settings.brain_confidence_threshold
+                                and loc_p.get("action_prompt")
+                            ):
+                                self._last_seen_signature = sig
+                                decision = "act"
+                                confidence = loc_conf
+                                thought = f"[local:reasoning] {loc_thought}".strip()
+                                action_prompt = str(loc_p.get("action_prompt"))
+                                matched_rule_id = loc_p.get("matched_rule_id")
+                                resolved_locally = True
+                            elif loc_dec == "ask_user" and loc_conf >= 70 and loc_p.get("question"):
+                                self._last_seen_signature = sig
+                                decision = "ask_user"
+                                confidence = loc_conf
+                                thought = f"[local:reasoning] {loc_thought}".strip()
+                                question = str(loc_p.get("question"))
+                                suggested_rule = loc_p.get("suggested_rule")
+                                resolved_locally = True
+            except Exception:
+                pass
+
+        if not fast_rule and not resolved_locally:
             from .self_resilience import get_quota_governor
 
             get_quota_governor().record_background_call("brain", self.settings.light_model)
@@ -340,11 +390,16 @@ class CognitiveBrain:
                 pass
         elif decision == "ask_user" and question:
             ctx = json.dumps(notable[:3], ensure_ascii=False)
+            existing_pending_ids = {int(q["id"]) for q in self.storage.list_brain_questions("pending")}
             qid = self.storage.create_brain_question(str(question), ctx, suggested_rule)
             action_taken = f"Asked user (question #{qid})"
-            suppress_notif = self.is_quiet_hours() or (
-                self.watcher.current_context == "media_meeting"
-                and not any(e.get("severity") == "critical" for e in notable)
+            suppress_notif = (
+                qid in existing_pending_ids
+                or self.is_quiet_hours()
+                or (
+                    self.watcher.current_context == "media_meeting"
+                    and not any(e.get("severity") == "critical" for e in notable)
+                )
             )
             if not suppress_notif:
                 q_str = str(question)[:240]
@@ -354,6 +409,7 @@ class CognitiveBrain:
                     if act == "dismiss":
                         self.storage.resolve_brain_question(qid, "dismissed")
                         self.storage.record_notification_feedback(q_str, "dismiss")
+                        self.storage.penalize_matching_brain_rule(str(suggested_rule or q_str), delta=-15)
                         self.storage.add_lesson("brain_dismiss", q_str[:160], "User dismissed alert notification")
                         try:
                             from .neural import NeuralEngine
@@ -605,6 +661,10 @@ class CognitiveBrain:
         closed_loop = self._execute_closed_loop_action(
             str(q.get("suggested_rule") or ""), user_answer
         )
+        if closed_loop is not None and closed_loop.get("status") == "declined":
+            self.storage.penalize_matching_brain_rule(
+                str(q.get("suggested_rule") or q["question"]), delta=-15
+            )
         if closed_loop is not None and closed_loop.get("executed"):
             reply = str(closed_loop.get("summary") or "Closed-loop remediation executed.")
             self.storage.add_brain_thought(

@@ -250,6 +250,88 @@ class DesktopAndEventBusTests(unittest.TestCase):
             finally:
                 st.close()
 
+    def test_brain_fast_path_before_gguf_local_act_decay_and_question_dedup(self) -> None:
+        import json as _json
+        import time as _time
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from sysagent.brain import CognitiveBrain
+        from sysagent.local_mind_client import LocalMindClient
+
+        with tempfile.TemporaryDirectory() as td:
+            st = Storage(Path(td) / "brain_up.db")
+            try:
+                # 1) Rule decay & prune + penalize_matching_brain_rule
+                stale_id = st.add_brain_rule("stale disk noise", "ignore", confidence=38)
+                fresh_id = st.add_brain_rule("high ram alert", "free_vram", confidence=95)
+                with st._lock, st._connect() as conn:
+                    conn.execute(
+                        "UPDATE brain_rules SET updated_at = datetime('now', 'localtime', '-40 days') WHERE id = ?",
+                        (stale_id,),
+                    )
+                res_decay = st.decay_and_prune_brain_rules(stale_days=30, decay_step=5, min_confidence=35)
+                self.assertEqual(res_decay["decayed"], 1)
+                self.assertEqual(res_decay["pruned"], 1)
+                self.assertIsNone(next((r for r in st.list_brain_rules() if r["id"] == stale_id), None))
+
+                pen_id = st.penalize_matching_brain_rule("high ram alert triggered", delta=-15)
+                self.assertEqual(pen_id, fresh_id)
+                fresh_rule = next(r for r in st.list_brain_rules() if r["id"] == fresh_id)
+                self.assertEqual(fresh_rule["confidence"], 80)
+                self.assertEqual(fresh_rule["hits"], 1)
+
+                # 2) Fast-path rule executes BEFORE local GGUF and cloud LLM
+                for _ in range(6):
+                    st.reinforce_brain_rule(fresh_id, delta=5)
+                ev = [{"timestamp": "12:00:00", "category": "health", "severity": "warning", "message": "high ram alert"}]
+                watcher = SimpleNamespace(
+                    get_events=lambda limit=15: ev,
+                    get_health_snapshot=lambda: {"cpu_percent": 10.0, "ram_percent": 92.0},
+                    current_context="normal",
+                    _send_desktop_notification=lambda *a, **kw: None,
+                )
+                agent = SimpleNamespace(
+                    run_turn=AsyncMock(return_value="freed"),
+                    reset_session=lambda sid: None,
+                    _get_client=lambda: LocalMindClient(st),
+                    auth=SimpleNamespace(is_configured=True, call_interactions=AsyncMock()),
+                )
+                cb = CognitiveBrain(Settings(), watcher, st, agent)
+                cb._last_cue_refresh = _time.monotonic()
+                cb.refresh_learned_cues = AsyncMock(return_value={})
+                with (
+                    patch("sysagent.local_mind.find_gguf_model", return_value=Path("/tmp/fake.gguf")),
+                    patch("sysagent.local_mind.LocalMind.run_gguf_inference") as mock_gguf,
+                ):
+                    out_fast = asyncio.run(cb.think_once(force=False))
+                self.assertEqual(out_fast["decision"], "act")
+                mock_gguf.assert_not_called()
+                agent.auth.call_interactions.assert_not_called()
+
+                # 3) Local reasoning GGUF `act` decision skips cloud LLM
+                st.delete_brain_rule(fresh_id)
+                ev2 = [{"timestamp": "12:00:05", "category": "systemd", "severity": "warning", "message": "unit foo degraded"}]
+                watcher.get_events = lambda limit=15: ev2
+                gguf_json = _json.dumps(
+                    {
+                        "decision": "act",
+                        "confidence": 90,
+                        "thought": "safe unit check",
+                        "action_prompt": "inspect systemd unit foo",
+                    }
+                )
+                with (
+                    patch("sysagent.local_mind.find_gguf_model", return_value=Path("/tmp/reason.gguf")),
+                    patch("sysagent.local_mind.LocalMind.run_gguf_inference", return_value=gguf_json),
+                ):
+                    out_loc = asyncio.run(cb.think_once(force=False))
+                self.assertEqual(out_loc["decision"], "act")
+                self.assertIn("[local:reasoning]", out_loc["thought"])
+                agent.auth.call_interactions.assert_not_called()
+            finally:
+                st.close()
+
 
 if __name__ == "__main__":
     unittest.main()
