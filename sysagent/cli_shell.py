@@ -437,7 +437,9 @@ def _prepare_fix_prompt(
     elif extra_cmd and extra_cmd.strip():
         data = {"command": extra_cmd.strip(), "exit_code": 1, "cwd": str(Path.cwd()), "stderr": ""}
     if data is None:
-        print(t("cli_no_last_error", loc), file=sys.stderr)
+        from .cli_ops import _prog_name
+
+        print(t("cli_no_last_error", loc, cli=_prog_name()), file=sys.stderr)
         return None
     cmd_str = str(data.get("command") or extra_cmd or "")
     exit_code = int(data.get("exit_code") or 1)

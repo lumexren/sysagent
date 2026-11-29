@@ -301,9 +301,11 @@ def truncate_tool_output(text: str, max_chars: int = 4000) -> str:
     """Keep head + tail of oversized tool outputs to prevent context/token bloat."""
     if len(text) <= max_chars:
         return text
+    if max_chars < 140:
+        return text[: max(0, max_chars)]
     head = int(max_chars * 0.65)
-    tail = max_chars - head - 48
-    omitted = len(text) - head - tail
+    tail = max(1, max_chars - head - 48)
+    omitted = max(0, len(text) - head - tail)
     return f"{text[:head]}\n...[truncated {omitted} chars]...\n{text[-tail:]}"
 
 

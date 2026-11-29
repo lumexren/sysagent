@@ -1382,6 +1382,22 @@ class SelfAwarenessAndMultiStepTests(unittest.TestCase):
             self.assertIn("dpo_audit", doc_rep)
             self.assertIn("episodic_workflows", doc_rep)
 
+            # 6) Evolve fuzzy patch anchor & truncate_tool_output small budget guard
+            from sysagent.evolve_patch import apply_patch_text
+            from sysagent.self_ops import truncate_tool_output
+
+            orig_src = "def demo():\n    a = 1\n    b = 2  # comment\n    return a + b\n"
+            patched_src = apply_patch_text(
+                orig_src,
+                "def demo():\n    a = 1\n    b = 2\n    return a + b",
+                "def demo():\n    return 3",
+            )
+            self.assertIsNotNone(patched_src)
+            self.assertIn("return 3", patched_src or "")
+
+            short_trunc = truncate_tool_output("x" * 500, max_chars=50)
+            self.assertEqual(len(short_trunc), 50)
+
 
 if __name__ == "__main__":
     unittest.main()

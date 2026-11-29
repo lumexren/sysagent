@@ -40,7 +40,9 @@ def apply_patch_text(
     start_line: int | None = None,
     end_line: int | None = None,
 ) -> str | None:
-    """Apply patch by exact substring, line-trimmed match, or 1-based line range."""
+    """Apply patch by exact substring, line-trimmed match, fuzzy sequence match, or 1-based line range."""
+    import difflib
+
     if replacement is None:
         return None
     if target and target in original:
@@ -54,6 +56,22 @@ def apply_patch_text(
                 if window == targ_lines:
                     rep = replacement if replacement.endswith("\n") else replacement + "\n"
                     return "".join(orig_lines[:i]) + rep + "".join(orig_lines[i + len(targ_lines) :])
+            if len(targ_lines) >= 2:
+                best_ratio = 0.0
+                best_idx = -1
+                targ_joined = "\n".join(targ_lines)
+                win_len = len(targ_lines)
+                for i in range(len(orig_lines) - win_len + 1):
+                    win_stripped = [ln.strip() for ln in orig_lines[i : i + win_len]]
+                    if win_stripped[0] != targ_lines[0] and win_stripped[-1] != targ_lines[-1]:
+                        continue
+                    ratio = difflib.SequenceMatcher(None, targ_joined, "\n".join(win_stripped)).ratio()
+                    if ratio > best_ratio:
+                        best_ratio = ratio
+                        best_idx = i
+                if best_idx >= 0 and best_ratio >= 0.82:
+                    rep = replacement if replacement.endswith("\n") else replacement + "\n"
+                    return "".join(orig_lines[:best_idx]) + rep + "".join(orig_lines[best_idx + win_len :])
     if isinstance(start_line, int) and isinstance(end_line, int) and 1 <= start_line <= end_line:
         orig_lines = original.splitlines(keepends=True)
         if end_line <= len(orig_lines):

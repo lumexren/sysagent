@@ -8,9 +8,9 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 
-CONFIG_DIR = Path.home() / ".config" / "sysagent"
+CONFIG_DIR = Path(os.environ.get("SYSAGENT_CONFIG_DIR") or (Path.home() / ".config" / "sysagent"))
 ENV_FILE = CONFIG_DIR / ".env"
-DATA_DIR = Path.home() / ".local" / "share" / "sysagent"
+DATA_DIR = Path(os.environ.get("SYSAGENT_DATA_DIR") or (Path.home() / ".local" / "share" / "sysagent"))
 
 
 def _load_env() -> None:

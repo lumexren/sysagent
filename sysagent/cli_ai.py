@@ -64,7 +64,8 @@ def _cmd_brain(base_url: str, action: str, locale: str | None = None) -> None:
         sys.exit(1)
 
 
-async def _stream_evolve(base_url: str) -> None:
+async def _stream_evolve(base_url: str, locale: str | None = None) -> None:
+    _ = locale
     ws_url = base_url.replace("http://", "ws://").replace("https://", "wss://")
     tok = get_settings().auth_token
     ws_url = f"{ws_url}/ws/evolve" + (f"?token={tok}" if tok else "")
@@ -115,7 +116,7 @@ def _cmd_evolve(base_url: str, action: str, locale: str | None = None) -> None:
     hdrs = _auth_headers()
     try:
         if action == "run":
-            asyncio.run(_stream_evolve(base_url))
+            asyncio.run(_stream_evolve(base_url, loc))
             return
         resp = ipc_get(f"{base_url}/api/evolve", headers=hdrs, timeout=5)
         resp.raise_for_status()

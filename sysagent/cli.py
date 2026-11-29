@@ -434,7 +434,7 @@ async def _send_and_stream(
     except websockets.exceptions.ConnectionClosed as exc:
         print(f"\n\033[31mWebSocket connection closed: {exc}\033[0m", file=sys.stderr)
     except (OSError, ConnectionRefusedError):
-        print(t("cli_daemon_offline", loc), file=sys.stderr)
+        print(t("cli_daemon_offline", loc, cli=_prog_name()), file=sys.stderr)
         sys.exit(1)
     finally:
         if sigint_installed:
@@ -1210,12 +1210,14 @@ def main() -> None:
             removed = logout_oauth(settings)
             print("OAuth token removed." if removed else "No OAuth token found.")
         elif args.subcommand == "export":
-            bundle = export_brain_bundle(Storage())
+            with Storage() as st_exp:
+                bundle = export_brain_bundle(st_exp)
             Path(args.file).write_text(json.dumps(bundle, indent=2, ensure_ascii=False), encoding="utf-8")
             print(f"Exported brain bundle to {args.file}")
         elif args.subcommand == "import":
             bundle = json.loads(Path(args.file).read_text(encoding="utf-8"))
-            counts = import_brain_bundle(bundle, Storage())
+            with Storage() as st_imp:
+                counts = import_brain_bundle(bundle, st_imp)
             print(f"Imported brain bundle: {counts}")
         elif args.subcommand == "top":
             from .top import run_top

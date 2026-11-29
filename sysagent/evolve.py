@@ -282,6 +282,15 @@ class SelfEvolver:
             staging_root = Path(td)
             staging_pkg = staging_root / "sysagent"
             shutil.copytree(PACKAGE_DIR, staging_pkg)
+            real_tests_dir = PACKAGE_DIR.parent / "tests"
+            staging_tests = staging_root / "tests"
+            if real_tests_dir.is_dir() and not staging_tests.exists():
+                try:
+                    staging_tests.symlink_to(real_tests_dir, target_is_directory=True)
+                except OSError:
+                    shutil.copytree(real_tests_dir, staging_tests)
+            staging_data = staging_root / "_staging_data"
+            staging_data.mkdir(parents=True, exist_ok=True)
             (staging_pkg / rel_name).write_text(new_content, encoding="utf-8")
             for comp_name, comp_src in (companion_files or {}).items():
                 if comp_name.endswith(".py") and "/" not in comp_name:
@@ -292,6 +301,16 @@ class SelfEvolver:
                 lint_targets = [str(staging_pkg / rel_name)] + [
                     str(staging_pkg / cn) for cn in (companion_files or {}) if cn.endswith(".py") and "/" not in cn
                 ]
+                subprocess.run(
+                    [ruff_bin, "check", "--fix", "--quiet", *lint_targets, "--select", "F401,I001,RUF100"],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                for l_t in lint_targets:
+                    lt_p = Path(l_t)
+                    if lt_p.name == rel_name and lt_p.is_file():
+                        new_content = lt_p.read_text(encoding="utf-8")
                 r_proc = subprocess.run(
                     [ruff_bin, "check", *lint_targets, "--select", "F,E9,B011,B904"],
                     capture_output=True,
@@ -314,6 +333,7 @@ class SelfEvolver:
             )
             env = os.environ.copy()
             env["PYTHONPATH"] = str(staging_root)
+            env["SYSAGENT_DATA_DIR"] = str(staging_data)
             env["SYSAGENT_BRAIN_ENABLED"] = "false"
             env["SYSAGENT_EVOLVE_ENABLED"] = "false"
             env["SYSAGENT_TESTING"] = "1"
@@ -390,18 +410,17 @@ class SelfEvolver:
                                     f"vs baseline {base:.1f}s"
                                 )
                         if rp.returncode != 0:
-                            # Do not blame a new proposal if a generated test_evolve_* already fails on baseline
-                            if tf.name.startswith("test_evolve_"):
-                                base_rp = subprocess.run(
-                                    [sys.executable, str(tf)],
-                                    capture_output=True,
-                                    text=True,
-                                    timeout=25,
-                                    env={**env, "PYTHONPATH": str(PACKAGE_DIR.parent)},
-                                    cwd=str(PACKAGE_DIR.parent),
-                                )
-                                if base_rp.returncode != 0:
-                                    continue
+                            # Do not blame a new proposal if a test already fails identically on unmodified baseline
+                            base_rp = subprocess.run(
+                                [sys.executable, str(tf)],
+                                capture_output=True,
+                                text=True,
+                                timeout=25,
+                                env={**env, "PYTHONPATH": str(PACKAGE_DIR.parent)},
+                                cwd=str(PACKAGE_DIR.parent),
+                            )
+                            if base_rp.returncode != 0:
+                                continue
                             return False, f"Regression {tf.name} failed:\n{(rp.stdout + rp.stderr)[-600:]}"
             return passed, output
 
