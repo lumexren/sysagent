@@ -433,11 +433,18 @@ class SelfEvolver:
         """Inspect the codebase and propose/apply an optimization, bugfix, or feature."""
         if self._evolve_lock.locked():
             return {"status": "skipped", "reason": "evolve_already_running"}
-        cortex = getattr(self, "cortex", None)
+        cortex = getattr(self, "cortex", None) or getattr(self.agent, "cortex", None)
         if not force and cortex is not None:
-            flow = getattr(cortex, "last_flow", None) or {}
-            if flow.get("suppress_low_priority"):
-                return {"status": "deferred", "reason": f"cortex_flow:{flow.get('mode', 'focus')}"}
+            flow = getattr(cortex, "last_flow", None)
+            if isinstance(flow, dict) and (
+                flow.get("suppress_low_priority") or flow.get("allow_heavy_background") is False
+            ):
+                reason = f"cortex_flow:{flow.get('mode', 'focus')}"
+                if flow.get("low_battery"):
+                    reason += ":low_battery"
+                elif flow.get("hot_thermal"):
+                    reason += ":hot_thermal"
+                return {"status": "deferred", "reason": reason}
         if not force:
             from .self_resilience import get_quota_governor
 

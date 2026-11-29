@@ -332,6 +332,35 @@ class DesktopAndEventBusTests(unittest.TestCase):
             finally:
                 st.close()
 
+    def test_closed_loop_cortex_evolve_gate_and_online_role_wiring(self) -> None:
+        import inspect
+        from types import SimpleNamespace
+
+        from sysagent.agent import AgentManager
+        from sysagent.evolve import SelfEvolver
+
+        with tempfile.TemporaryDirectory() as td:
+            st = Storage(Path(td) / "ev_gate.db")
+            try:
+                fake_agent = SimpleNamespace(
+                    cortex=SimpleNamespace(
+                        last_flow={
+                            "mode": "idle_maintenance",
+                            "suppress_low_priority": False,
+                            "allow_heavy_background": False,
+                            "low_battery": True,
+                        }
+                    )
+                )
+                ev = SelfEvolver(Settings(), SimpleNamespace(), st, fake_agent)
+                res = asyncio.run(ev.evolve_once(force=False))
+                self.assertEqual(res["status"], "deferred")
+                self.assertIn("low_battery", res["reason"])
+            finally:
+                st.close()
+
+        self.assertIn("online_role_step", inspect.getsource(AgentManager.run_turn))
+
 
 if __name__ == "__main__":
     unittest.main()

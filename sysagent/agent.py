@@ -1503,6 +1503,22 @@ class AgentManager:
                             LocalMind(self.storage).record_and_learn(
                                 user_message, clean_tool_calls, text
                             )
+                            try:
+                                from .local_mind import classify_task_role
+                                from .neural import NeuralEngine
+
+                                inferred_role = (
+                                    "chat"
+                                    if not clean_tool_calls
+                                    else classify_task_role(
+                                        user_message, clean_tool_calls, storage=self.storage
+                                    )
+                                )
+                                NeuralEngine(self.storage).online_role_step(
+                                    user_message, inferred_role, reward=1.0
+                                )
+                            except Exception:
+                                pass
                             _FAST_PATH_READONLY = {
                                 "system_status", "list_processes", "list_systemd_units", "list_directory",
                                 "read_file", "search_files", "list_memories", "list_automations",
