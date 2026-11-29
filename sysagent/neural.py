@@ -421,10 +421,21 @@ class NeuralEngine:
         n_tools = len(tool_classes)
         n_roles = self.weights["W_role"].shape[1]
 
-        if B >= 12:
-            val_mask = (np.arange(B) % 7) == 0
-            tr_idx = np.where(~val_mask)[0]
-            va_idx = np.where(val_mask)[0]
+        if B >= 60:
+            t_counts = np.bincount(y_tool[y_tool >= 0], minlength=max(1, n_tools))
+            can_val = np.array(
+                [
+                    (i % 7 == 0) and (y_tool[i] < 0 or t_counts[y_tool[i]] >= 2)
+                    for i in range(B)
+                ],
+                dtype=bool,
+            )
+            if can_val.any() and (~can_val).any():
+                tr_idx = np.where(~can_val)[0]
+                va_idx = np.where(can_val)[0]
+            else:
+                tr_idx = np.arange(B)
+                va_idx = np.arange(B)
         else:
             tr_idx = np.arange(B)
             va_idx = np.arange(B)
