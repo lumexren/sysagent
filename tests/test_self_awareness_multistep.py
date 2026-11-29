@@ -1398,6 +1398,80 @@ class SelfAwarenessAndMultiStepTests(unittest.TestCase):
             short_trunc = truncate_tool_output("x" * 500, max_chars=50)
             self.assertEqual(len(short_trunc), 50)
 
+    def test_agy_acp_transport_streaming_and_fallback(self) -> None:
+        import os
+        import subprocess
+        import sys
+        from sysagent.agy_acp import AgyAcpTransport
+        from sysagent.auth import _AgyCliInteractions
+
+        mock_acp_py = self.root / "mock_acp.py"
+        mock_acp_py.write_text(
+            "import json, sys\n"
+            "while True:\n"
+            "    raw = sys.stdin.readline()\n"
+            "    if not raw:\n"
+            "        break\n"
+            "    raw = raw.strip()\n"
+            "    if not raw:\n"
+            "        continue\n"
+            "    req = json.loads(raw)\n"
+            "    rid = req.get('id')\n"
+            "    m = req.get('method')\n"
+            "    if m == 'initialize':\n"
+            "        print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {'protocolVersion': 1}}), flush=True)\n"
+            "    elif m == 'session/new':\n"
+            "        print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {'sessionId': 'sess-1'}}), flush=True)\n"
+            "    elif m in ('session/set_model', 'session/close'):\n"
+            "        print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {}}), flush=True)\n"
+            "    elif m == 'session/prompt':\n"
+            "        sid = req['params']['sessionId']\n"
+            "        txt = req['params']['prompt'][0]['text']\n"
+            "        print(json.dumps({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': sid, 'update': {'sessionUpdate': 'agent_thought_chunk', 'content': {'type': 'text', 'text': 'thinking'}}}}), flush=True)\n"
+            "        print(json.dumps({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': sid, 'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'Hel'}}}}), flush=True)\n"
+            "        print(json.dumps({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': sid, 'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'lo ' + txt[:6]}}}}), flush=True)\n"
+            "        print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {'stopReason': 'end_turn'}}), flush=True)\n",
+            encoding="utf-8",
+        )
+        real_popen = subprocess.Popen
+
+        def _fake_popen(cmd, *args, **kwargs):
+            return real_popen([sys.executable, str(mock_acp_py)], *args, **kwargs)
+
+        with patch("sysagent.agy_acp.subprocess.Popen", side_effect=_fake_popen):
+            tr = AgyAcpTransport("/usr/bin/agy")
+            try:
+                out1 = tr.prompt("World!", "gemini-4-neon-low")
+                self.assertEqual(out1, "Hello World!")
+                pid1 = tr._proc.pid if tr._proc else None
+                out2 = tr.prompt("Again!", "gemini-4-neon-low")
+                self.assertEqual(out2, "Hello Again!")
+                self.assertEqual(tr._proc.pid if tr._proc else None, pid1)
+
+                streamed = list(tr.stream_prompt("Stream", "gemini-4-neon-low"))
+                self.assertEqual(
+                    streamed,
+                    [("thought", "thinking"), ("text", "Hel"), ("text", "lo Stream")],
+                )
+            finally:
+                tr.close()
+
+        # Verify _AgyCliInteractions streams via ACP when enabled and falls back to -p on error
+        with patch.dict(os.environ, {"SYSAGENT_TESTING": "0", "SYSAGENT_AGY_ACP": "1"}):
+            cli = _AgyCliInteractions("/usr/bin/agy")
+            with patch.object(cli._acp, "stream_prompt", return_value=iter([("text", "A"), ("text", "CP")])):
+                evs = list(cli.create(model="gemini-4-neon", input="hi", stream=True))
+            self.assertEqual([e.delta.text for e in evs if e.event_type == "step.delta"], ["A", "CP"])
+            self.assertEqual(evs[-1].interaction.output_text, "ACP")
+
+            with (
+                patch.object(cli._acp, "stream_prompt", side_effect=RuntimeError("acp down")),
+                patch.object(cli._acp, "prompt", side_effect=RuntimeError("acp down")),
+                patch("sysagent.auth.subprocess.run", return_value=SimpleNamespace(returncode=0, stdout="CLI_OK", stderr="")),
+            ):
+                fb_evs = list(cli.create(model="gemini-4-neon", input="hi", stream=True))
+            self.assertEqual(fb_evs[-1].interaction.output_text, "CLI_OK")
+
 
 if __name__ == "__main__":
     unittest.main()

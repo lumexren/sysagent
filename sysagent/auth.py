@@ -52,11 +52,20 @@ def _resolve_agy_model(model: str, thinking_level: str = "low") -> str:
 
 
 class _AgyCliInteractions:
-    """Adapter implementing `client.interactions.create(...)` over `agy` CLI (Google AI Pro subscription)."""
+    """Adapter implementing `client.interactions.create(...)` over warm `agy acp` (with `agy -p` fallback)."""
 
     def __init__(self, agy_bin: str) -> None:
+        from .agy_acp import AgyAcpTransport
+
         self.agy_bin = agy_bin
         self._history: dict[str, list[str]] = {}
+        self._acp = AgyAcpTransport(agy_bin)
+        self._use_acp = os.environ.get("SYSAGENT_AGY_ACP", "1").strip().lower() not in {
+            "0",
+            "false",
+            "no",
+            "off",
+        }
 
     def _build_prompt(
         self,
@@ -123,6 +132,11 @@ class _AgyCliInteractions:
         return "\n\n---\n\n".join(parts), history
 
     def _invoke_cli(self, full_prompt: str, agy_model: str) -> str:
+        if self._use_acp and os.environ.get("SYSAGENT_TESTING") != "1":
+            try:
+                return self._acp.prompt(full_prompt, agy_model, timeout=90.0)
+            except Exception:
+                pass
         proc = subprocess.run(
             [
                 self.agy_bin,
@@ -191,10 +205,39 @@ class _AgyCliInteractions:
         full_prompt, history = self._build_prompt(
             input, system_instruction, tools, previous_interaction_id
         )
-        text = self._invoke_cli(full_prompt, agy_model)
         new_id = f"agy-{uuid.uuid4().hex[:10]}"
 
         if stream:
+            if self._use_acp and os.environ.get("SYSAGENT_TESTING") != "1":
+                def _acp_gen():
+                    chunks: list[str] = []
+                    try:
+                        for kind, chunk in self._acp.stream_prompt(full_prompt, agy_model, timeout=90.0):
+                            if kind == "text":
+                                chunks.append(chunk)
+                            yield SimpleNamespace(
+                                event_type="step.delta",
+                                delta=SimpleNamespace(type=kind, text=chunk),
+                            )
+                        full_text = "".join(chunks).strip()
+                    except Exception:
+                        if chunks:
+                            full_text = "".join(chunks).strip()
+                        else:
+                            full_text = self._invoke_cli(full_prompt, agy_model)
+                            yield SimpleNamespace(
+                                event_type="step.delta",
+                                delta=SimpleNamespace(type="text", text=full_text),
+                            )
+                    history.append(f"ASSISTANT:\n{full_text}")
+                    self._history[new_id] = history[-16:]
+                    yield SimpleNamespace(
+                        event_type="interaction.complete",
+                        interaction=SimpleNamespace(id=new_id, steps=[], output_text=full_text),
+                    )
+                return _acp_gen()
+
+            text = self._invoke_cli(full_prompt, agy_model)
             history.append(f"ASSISTANT:\n{text}")
             self._history[new_id] = history[-16:]
 
@@ -208,6 +251,8 @@ class _AgyCliInteractions:
                     interaction=SimpleNamespace(id=new_id, steps=[], output_text=text),
                 )
             return _gen()
+
+        text = self._invoke_cli(full_prompt, agy_model)
 
         if tools and ("__tool_calls__" in text or '"tool_calls"' in text):
             raw_calls, preamble_text = self._extract_calls(text)
@@ -353,8 +398,15 @@ def get_auth_status(settings: Settings) -> dict[str, Any]:
     def _check_agy() -> dict[str, Any] | None:
         agy_bin = _find_agy_cli()
         if agy_bin:
+            use_acp = os.environ.get("SYSAGENT_AGY_ACP", "1").strip().lower() not in {
+                "0",
+                "false",
+                "no",
+                "off",
+            }
             return {
                 "mode": "agy_cli",
+                "transport": "acp" if use_acp else "cli",
                 "configured": True,
                 "project": "google-ai-pro",
             }
