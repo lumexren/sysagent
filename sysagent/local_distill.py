@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import Counter
 import difflib
 import json
+import os
 import subprocess
 from datetime import datetime
 from pathlib import Path
@@ -280,6 +281,25 @@ class _LocalDistillMixin:
             try:
                 gov.record_background_call(caller, teacher)
                 recorded_bg = True
+                use_acp = (
+                    os.environ.get("SYSAGENT_AGY_ACP", "1").strip().lower()
+                    not in {"0", "false", "no", "off"}
+                    and os.environ.get("SYSAGENT_TESTING") != "1"
+                )
+                if use_acp:
+                    try:
+                        from .agy_acp import get_shared_acp_transport
+
+                        acp_out = get_shared_acp_transport(agy_bin).prompt(
+                            prompt, teacher, timeout=90.0
+                        )
+                        if "{" in acp_out:
+                            return acp_out.strip(), teacher
+                    except Exception as acp_exc:
+                        acp_low = str(acp_exc).lower()
+                        if any(k in acp_low for k in ("429", "quota", "resource_exhausted")):
+                            gov.record_rate_limit(teacher)
+                            return None, teacher
                 proc = subprocess.run(
                     [
                         agy_bin,

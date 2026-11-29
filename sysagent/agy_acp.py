@@ -19,6 +19,7 @@ class AgyAcpTransport:
     def __init__(self, agy_bin: str) -> None:
         self.agy_bin = agy_bin
         self._lock = threading.RLock()
+        self._write_lock = threading.Lock()
         self._proc: subprocess.Popen[bytes] | None = None
         self._req_id = 0
         self._initialized = False
@@ -61,11 +62,12 @@ class AgyAcpTransport:
         return self._req_id
 
     def _send(self, payload: dict[str, Any]) -> None:
-        if self._proc is None or self._proc.stdin is None:
-            raise RuntimeError("ACP process stdin unavailable")
-        data = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
-        self._proc.stdin.write(data)
-        self._proc.stdin.flush()
+        with self._write_lock:
+            if self._proc is None or self._proc.stdin is None:
+                raise RuntimeError("ACP process stdin unavailable")
+            data = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+            self._proc.stdin.write(data)
+            self._proc.stdin.flush()
 
     def _read_line_nonblock(self, deadline: float) -> str | None:
         """Read one UTF-8 line from stdout using raw os.read so select() never misses buffered bytes."""
@@ -379,3 +381,56 @@ class AgyAcpTransport:
             finally:
                 if ephemeral:
                     self._close_session(sid)
+
+    def cancel_session(self, session_key: str) -> bool:
+        """Send a non-blocking JSON-RPC `session/cancel` notification for an active session."""
+        sid = self._sessions.get(session_key)
+        if not sid or not self.is_alive():
+            return False
+        try:
+            self._send(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "session/cancel",
+                    "params": {"sessionId": sid},
+                }
+            )
+            return True
+        except Exception:
+            return False
+
+    def close_session_key(self, session_key: str) -> bool:
+        """Close and evict a cached persistent ACP session by its caller key."""
+        with self._lock:
+            sid = self._sessions.pop(session_key, None)
+            self._session_models.pop(session_key, None)
+            if not sid:
+                return False
+            self._close_session(sid)
+            return True
+
+
+_SHARED_LOCK = threading.Lock()
+_SHARED_TRANSPORTS: dict[str, AgyAcpTransport] = {}
+
+
+def get_shared_acp_transport(agy_bin: str) -> AgyAcpTransport:
+    """Return a process-wide shared warm ACP transport for `agy_bin`."""
+    with _SHARED_LOCK:
+        tr = _SHARED_TRANSPORTS.get(agy_bin)
+        if tr is None:
+            tr = AgyAcpTransport(agy_bin)
+            _SHARED_TRANSPORTS[agy_bin] = tr
+        return tr
+
+
+def close_shared_acp_transport() -> None:
+    """Close and clear all process-wide shared ACP transports."""
+    with _SHARED_LOCK:
+        transports = list(_SHARED_TRANSPORTS.values())
+        _SHARED_TRANSPORTS.clear()
+    for tr in transports:
+        try:
+            tr.close()
+        except Exception:
+            pass

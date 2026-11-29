@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 import threading
+import weakref
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -32,6 +33,16 @@ def _get_db_lock(db_path: Path) -> threading.RLock:
         return lock
 
 
+def _close_sqlite_box(conn_box: list[sqlite3.Connection | None]) -> None:
+    conn = conn_box[0]
+    conn_box[0] = None
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
 class Storage(_BrainStorageMixin):
     """Thread-safe SQLite storage for SysAgent."""
 
@@ -39,7 +50,8 @@ class Storage(_BrainStorageMixin):
         self.db_path = db_path or (DATA_DIR / "sysagent.db")
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = _get_db_lock(self.db_path)
-        self._conn: sqlite3.Connection | None = None
+        self._conn_box: list[sqlite3.Connection | None] = [None]
+        self._finalizer = weakref.finalize(self, _close_sqlite_box, self._conn_box)
         self._fts_enabled = False
         self._fts_dirty = True
         db_key = str(self.db_path.resolve())
@@ -50,6 +62,14 @@ class Storage(_BrainStorageMixin):
                 _FTS_ENABLED_DBS.add(db_key)
         else:
             self._fts_enabled = db_key in _FTS_ENABLED_DBS
+
+    @property
+    def _conn(self) -> sqlite3.Connection | None:
+        return self._conn_box[0]
+
+    @_conn.setter
+    def _conn(self, value: sqlite3.Connection | None) -> None:
+        self._conn_box[0] = value
 
     def close(self) -> None:
         with self._lock:

@@ -55,11 +55,12 @@ class _AgyCliInteractions:
     """Adapter implementing `client.interactions.create(...)` over warm `agy acp` (with `agy -p` fallback)."""
 
     def __init__(self, agy_bin: str) -> None:
-        from .agy_acp import AgyAcpTransport
+        from .agy_acp import get_shared_acp_transport
 
         self.agy_bin = agy_bin
         self._history: dict[str, list[str]] = {}
-        self._acp = AgyAcpTransport(agy_bin)
+        self._acp_session_keys: dict[str, str] = {}
+        self._acp = get_shared_acp_transport(agy_bin)
         self._use_acp = os.environ.get("SYSAGENT_AGY_ACP", "1").strip().lower() not in {
             "0",
             "false",
@@ -131,10 +132,10 @@ class _AgyCliInteractions:
         parts.extend(compacted)
         return "\n\n---\n\n".join(parts), history
 
-    def _invoke_cli(self, full_prompt: str, agy_model: str) -> str:
+    def _invoke_cli(self, full_prompt: str, agy_model: str, session_key: str | None = None) -> str:
         if self._use_acp and os.environ.get("SYSAGENT_TESTING") != "1":
             try:
-                return self._acp.prompt(full_prompt, agy_model, timeout=90.0)
+                return self._acp.prompt(full_prompt, agy_model, session_key=session_key, timeout=90.0)
             except Exception:
                 pass
         proc = subprocess.run(
@@ -206,13 +207,23 @@ class _AgyCliInteractions:
             input, system_instruction, tools, previous_interaction_id
         )
         new_id = f"agy-{uuid.uuid4().hex[:10]}"
+        session_key = self._acp_session_keys.get(previous_interaction_id or "") or f"sess-{uuid.uuid4().hex[:10]}"
+        self._acp_session_keys[new_id] = session_key
+        if len(self._acp_session_keys) > 256:
+            oldest_sk = next(iter(self._acp_session_keys))
+            self._acp_session_keys.pop(oldest_sk, None)
 
         if stream:
             if self._use_acp and os.environ.get("SYSAGENT_TESTING") != "1":
                 def _acp_gen():
                     chunks: list[str] = []
                     try:
-                        for kind, chunk in self._acp.stream_prompt(full_prompt, agy_model, timeout=90.0):
+                        for kind, chunk in self._acp.stream_prompt(
+                            full_prompt,
+                            agy_model,
+                            session_key=session_key,
+                            timeout=90.0,
+                        ):
                             if kind == "text":
                                 chunks.append(chunk)
                             yield SimpleNamespace(
@@ -224,7 +235,7 @@ class _AgyCliInteractions:
                         if chunks:
                             full_text = "".join(chunks).strip()
                         else:
-                            full_text = self._invoke_cli(full_prompt, agy_model)
+                            full_text = self._invoke_cli(full_prompt, agy_model, session_key=session_key)
                             yield SimpleNamespace(
                                 event_type="step.delta",
                                 delta=SimpleNamespace(type="text", text=full_text),
@@ -237,7 +248,7 @@ class _AgyCliInteractions:
                     )
                 return _acp_gen()
 
-            text = self._invoke_cli(full_prompt, agy_model)
+            text = self._invoke_cli(full_prompt, agy_model, session_key=session_key)
             history.append(f"ASSISTANT:\n{text}")
             self._history[new_id] = history[-16:]
 
@@ -252,7 +263,7 @@ class _AgyCliInteractions:
                 )
             return _gen()
 
-        text = self._invoke_cli(full_prompt, agy_model)
+        text = self._invoke_cli(full_prompt, agy_model, session_key=session_key)
 
         if tools and ("__tool_calls__" in text or '"tool_calls"' in text):
             raw_calls, preamble_text = self._extract_calls(text)
@@ -266,7 +277,11 @@ class _AgyCliInteractions:
                     "and use `edit_file` instead of large `write_file` patch scripts."
                 )
                 try:
-                    repaired = self._invoke_cli(f"{full_prompt}\n\n---\n\n{repair_prompt}", agy_model)
+                    repaired = self._invoke_cli(
+                        f"{full_prompt}\n\n---\n\n{repair_prompt}",
+                        agy_model,
+                        session_key=session_key,
+                    )
                     if "__tool_calls__" in repaired or '"tool_calls"' in repaired:
                         raw_calls, preamble_text = self._extract_calls(repaired)
                     else:
@@ -313,6 +328,13 @@ class _AgyCliInteractions:
             oldest = next(iter(self._history))
             self._history.pop(oldest, None)
         return SimpleNamespace(id=new_id, steps=[], output_text=text)
+
+    def cancel(self, interaction_id: str) -> bool:
+        """Cancel an active ACP turn associated with `interaction_id`."""
+        skey = self._acp_session_keys.get(interaction_id)
+        if not skey:
+            return False
+        return self._acp.cancel_session(skey)
 
 
 class AgyCliClient:

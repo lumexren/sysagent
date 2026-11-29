@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -532,9 +533,13 @@ class SelfAwarenessAndMultiStepTests(unittest.TestCase):
                 },
                 ensure_ascii=False,
             )
-            with patch("sysagent.auth._find_agy_cli", return_value="/usr/bin/agy"), patch(
-                "sysagent.local_mind.subprocess.run",
-                return_value=SimpleNamespace(returncode=0, stdout=teacher_payload, stderr=""),
+            with (
+                patch.dict(os.environ, {"SYSAGENT_TESTING": "1"}),
+                patch("sysagent.auth._find_agy_cli", return_value="/usr/bin/agy"),
+                patch(
+                    "sysagent.local_mind.subprocess.run",
+                    return_value=SimpleNamespace(returncode=0, stdout=teacher_payload, stderr=""),
+                ),
             ):
                 res = lm.distill_from_teachers(count_per_teacher=2, allow_local_fallback=False)
 
@@ -1471,6 +1476,134 @@ class SelfAwarenessAndMultiStepTests(unittest.TestCase):
             ):
                 fb_evs = list(cli.create(model="gemini-4-neon", input="hi", stream=True))
             self.assertEqual(fb_evs[-1].interaction.output_text, "CLI_OK")
+
+    def test_acp_persistent_sessions_cancel_sd_notify_and_storage_gc(self) -> None:
+        import gc
+        import os
+        import socket
+        import sqlite3
+        import subprocess
+        import sys
+        import time
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from sysagent.agy_acp import close_shared_acp_transport
+        from sysagent.auth import _AgyCliInteractions
+        from sysagent.local_mind import LocalMind
+        from sysagent.server import _sd_notify
+        from sysagent.storage import Storage
+
+        # 1) Persistent ACP session_key reuse across previous_interaction_id & session/cancel
+        close_shared_acp_transport()
+        mock_acp_py = self.root / "mock_acp_persist.py"
+        new_count_file = self.root / "acp_new_count.txt"
+        cancel_log_file = self.root / "acp_cancel.txt"
+        mock_acp_py.write_text(
+            "import json, sys, pathlib\n"
+            f"new_file = pathlib.Path({str(new_count_file)!r})\n"
+            f"cancel_file = pathlib.Path({str(cancel_log_file)!r})\n"
+            "cnt = 0\n"
+            "while True:\n"
+            "    raw = sys.stdin.readline()\n"
+            "    if not raw:\n"
+            "        break\n"
+            "    raw = raw.strip()\n"
+            "    if not raw:\n"
+            "        continue\n"
+            "    req = json.loads(raw)\n"
+            "    rid = req.get('id')\n"
+            "    m = req.get('method')\n"
+            "    if m == 'initialize':\n"
+            "        print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {'protocolVersion': 1}}), flush=True)\n"
+            "    elif m == 'session/new':\n"
+            "        cnt += 1\n"
+            "        new_file.write_text(str(cnt), encoding='utf-8')\n"
+            "        print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {'sessionId': f'sid-{cnt}'}}), flush=True)\n"
+            "    elif m in ('session/set_model', 'session/close'):\n"
+            "        print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {}}), flush=True)\n"
+            "    elif m == 'session/cancel':\n"
+            "        cancel_file.write_text(json.dumps(req.get('params')), encoding='utf-8')\n"
+            "    elif m == 'session/prompt':\n"
+            "        sid = req['params']['sessionId']\n"
+            "        print(json.dumps({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': sid, 'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': f'ok:{sid}'}}}}), flush=True)\n"
+            "        print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {'stopReason': 'end_turn'}}), flush=True)\n",
+            encoding="utf-8",
+        )
+        real_popen = subprocess.Popen
+
+        def _fake_popen(cmd, *args, **kwargs):
+            return real_popen([sys.executable, str(mock_acp_py)], *args, **kwargs)
+
+        try:
+            with (
+                patch("sysagent.agy_acp.subprocess.Popen", side_effect=_fake_popen),
+                patch.dict(os.environ, {"SYSAGENT_TESTING": "0", "SYSAGENT_AGY_ACP": "1"}),
+            ):
+                cli = _AgyCliInteractions("/usr/bin/agy-persist")
+                r1 = cli.create(model="gemini-4-neon", input="turn 1", stream=False)
+                r2 = cli.create(
+                    model="gemini-4-neon",
+                    input="turn 2",
+                    previous_interaction_id=r1.id,
+                    stream=False,
+                )
+                self.assertEqual(r1.output_text, "ok:sid-1")
+                self.assertEqual(r2.output_text, "ok:sid-1")
+                self.assertEqual(new_count_file.read_text(encoding="utf-8"), "1")
+                self.assertTrue(cli.cancel(r2.id))
+                for _ in range(20):
+                    if cancel_log_file.exists():
+                        break
+                    time.sleep(0.02)
+                self.assertTrue(cancel_log_file.exists())
+                self.assertIn("sid-1", cancel_log_file.read_text(encoding="utf-8"))
+        finally:
+            close_shared_acp_transport()
+
+        # 2) Teacher distillation routes through shared warm ACP transport when enabled
+        st = Storage(self.root / "distill_acp.db")
+        try:
+            lm = LocalMind(storage=st)
+            fake_tr = SimpleNamespace(prompt=lambda p, m, timeout=90.0: '{"samples": []}')
+            with (
+                patch.dict(os.environ, {"SYSAGENT_TESTING": "0", "SYSAGENT_AGY_ACP": "1"}),
+                patch("sysagent.auth._find_agy_cli", return_value="/usr/bin/agy-persist"),
+                patch("sysagent.agy_acp.get_shared_acp_transport", return_value=fake_tr) as mock_get_tr,
+                patch("sysagent.local_distill.subprocess.run") as mock_subproc,
+            ):
+                out, used = lm._call_teacher_model("gemini-4-neon-low", "distill prompt")
+            self.assertEqual(out, '{"samples": []}')
+            self.assertEqual(used, "gemini-4-neon-low")
+            mock_get_tr.assert_called_once_with("/usr/bin/agy-persist")
+            mock_subproc.assert_not_called()
+        finally:
+            st.close()
+
+        # 3) _sd_notify sends READY=1 and WATCHDOG=1 datagrams to NOTIFY_SOCKET
+        sock_path = self.root / "sd_notify.sock"
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        try:
+            srv.bind(str(sock_path))
+            srv.settimeout(2.0)
+            with patch.dict(os.environ, {"NOTIFY_SOCKET": str(sock_path)}):
+                self.assertTrue(_sd_notify("READY=1"))
+                self.assertTrue(_sd_notify("WATCHDOG=1"))
+            self.assertEqual(srv.recv(64), b"READY=1")
+            self.assertEqual(srv.recv(64), b"WATCHDOG=1")
+        finally:
+            srv.close()
+
+        # 4) Storage weakref.finalize closes SQLite connection on GC
+        gc_st = Storage(self.root / "gc_test.db")
+        gc_st.set_memory("k", "v")
+        raw_conn = gc_st._conn
+        self.assertIsNotNone(raw_conn)
+        assert raw_conn is not None
+        del gc_st
+        gc.collect()
+        with self.assertRaises(sqlite3.ProgrammingError):
+            raw_conn.execute("SELECT 1")
 
 
 if __name__ == "__main__":

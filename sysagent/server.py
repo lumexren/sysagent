@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import socket
 import subprocess
 import time
 import uuid
@@ -86,18 +87,54 @@ watcher.automation_callback = _run_automation
 watcher.inspect_callback = _inspect_alert
 
 
+def _sd_notify(state: str) -> bool:
+    """Send a systemd sd_notify datagram (READY=1, WATCHDOG=1, STOPPING=1) if NOTIFY_SOCKET is set."""
+    addr = os.environ.get("NOTIFY_SOCKET", "").strip()
+    if not addr:
+        return False
+    target = ("\0" + addr[1:]) if addr.startswith("@") else addr
+    sock: socket.socket | None = None
+    try:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        sock.sendto(state.encode("utf-8"), target)
+        return True
+    except OSError:
+        return False
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     configure_logging(daemon=True)
     logger.info("Starting SysAgent Daemon v%s", __version__)
     auth.initialize()
     testing_mode = os.environ.get("SYSAGENT_TESTING") == "1"
+    watchdog_task: asyncio.Task[None] | None = None
     if not testing_mode:
         await asyncio.to_thread(self_guard.on_startup)
         watcher.start()
         brain.start()
         evolver.start()
         self_monitor.start()
+        _sd_notify("READY=1")
+        try:
+            watchdog_usec = int(os.environ.get("WATCHDOG_USEC", "0") or "0")
+        except ValueError:
+            watchdog_usec = 0
+        if watchdog_usec > 0:
+            interval = max(1.0, (watchdog_usec / 1_000_000.0) / 2.5)
+
+            async def _watchdog_loop() -> None:
+                while True:
+                    await asyncio.sleep(interval)
+                    _sd_notify("WATCHDOG=1")
+
+            watchdog_task = asyncio.create_task(_watchdog_loop())
     sock = Path(settings.socket_path)
 
     async def _chmod_socket_when_ready() -> None:
@@ -115,12 +152,27 @@ async def lifespan(_app: FastAPI):
         yield
     finally:
         chmod_task.cancel()
+        if watchdog_task is not None:
+            watchdog_task.cancel()
         logger.info("Stopping SysAgent Daemon")
         if not testing_mode:
+            _sd_notify("STOPPING=1")
             await self_monitor.stop()
             await evolver.stop()
             await brain.stop()
             await watcher.stop()
+            try:
+                from .agy_acp import close_shared_acp_transport
+
+                close_shared_acp_transport()
+            except Exception:
+                pass
+            try:
+                from .local_gguf import _release_all_warm_models
+
+                _release_all_warm_models()
+            except Exception:
+                pass
             self_guard.mark_clean_shutdown()
 
 
