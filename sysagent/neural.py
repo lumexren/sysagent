@@ -196,6 +196,9 @@ class NeuralEngine:
             self.weights["W_stall"] = (rng.normal(0.0, 0.05, (HIDDEN_DIM, 1))).astype(np.float32)
             self.weights["b_stall"] = np.zeros((1,), dtype=np.float32)
 
+        if "h_wm" not in self.weights or self.weights["h_wm"].shape != (INPUT_DIM,):
+            self.weights["h_wm"] = np.zeros((INPUT_DIM,), dtype=np.float32)
+
     def _save(self) -> None:
         self.meta["param_count"] = self._count_params()
         try:
@@ -717,6 +720,87 @@ class NeuralEngine:
         self.weights["b_role"] -= lr * db_role * clip
         self._save()
         return True
+
+    def feature_similarity(self, text_a: str, text_b: str) -> float:
+        """Compute pure-NumPy cosine similarity between two texts in feature space."""
+        va = self.encode_features(text_a)
+        vb = self.encode_features(text_b)
+        na = float(np.linalg.norm(va))
+        nb = float(np.linalg.norm(vb))
+        if na <= 1e-8 or nb <= 1e-8:
+            return 0.0
+        return float(np.clip(np.dot(va, vb) / (na * nb), -1.0, 1.0))
+
+    def perceive_stream_event(
+        self,
+        text: str,
+        sys_state: dict[str, Any] | None = None,
+        alpha: float = 0.28,
+    ) -> dict[str, Any]:
+        """Update recurrent working memory (`h_wm`), compute surprise, and queue novel states for curiosity."""
+        if "W1" not in self.weights:
+            self._ensure_initialized(list(self.meta.get("tool_classes") or ["system_status"]))
+        x_t = self.encode_features(text, sys_state=sys_state).reshape(1, -1)
+        e_t = x_t[0].astype(np.float32)
+        e_norm = e_t / max(1e-6, float(np.linalg.norm(e_t)))
+
+        h_prev = self.weights.get("h_wm")
+        if h_prev is None or h_prev.shape != (INPUT_DIM,):
+            h_prev = np.zeros((INPUT_DIM,), dtype=np.float32)
+
+        wm_steps = int(self.meta.get("wm_steps", 0) or 0)
+        h_prev_norm_val = float(np.linalg.norm(h_prev))
+        if wm_steps > 0 and h_prev_norm_val > 1e-6:
+            h_prev_n = h_prev / h_prev_norm_val
+            cos_sim = float(np.clip(np.dot(e_norm, h_prev_n), -1.0, 1.0))
+            novelty = max(0.0, min(1.0, 1.0 - max(0.0, cos_sim)))
+        else:
+            novelty = 0.0
+
+        unc = self.predict_with_uncertainty(text, sys_state=sys_state)
+        ent = float(unc.get("entropy", 0.0) or 0.0)
+        surprise = round(min(1.0, 0.70 * novelty + 0.30 * ent), 4)
+
+        a = min(0.9, max(0.05, float(alpha)))
+        h_new = (1.0 - a) * h_prev + a * e_norm
+        h_new = (h_new / max(1e-6, float(np.linalg.norm(h_new)))).astype(np.float32)
+
+        prev_ema = float(self.meta.get("wm_surprise_ema", surprise) or surprise)
+        wm_surprise_ema = round(0.85 * prev_ema + 0.15 * surprise if wm_steps > 0 else surprise, 4)
+        attention_triggered = bool(wm_steps > 0 and surprise >= max(0.38, prev_ema + 0.12))
+
+        self._detach_for_write()
+        self.weights["h_wm"] = h_new
+        self.meta["wm_steps"] = wm_steps + 1
+        self.meta["last_surprise"] = surprise
+        self.meta["wm_surprise_ema"] = wm_surprise_ema
+
+        queue = list(self.meta.get("curiosity_queue") or [])
+        if attention_triggered or unc.get("uncertain"):
+            norm_key = (text or "").strip().lower()[:120]
+            if norm_key and not any(str(q.get("text") or "").strip().lower()[:120] == norm_key for q in queue):
+                queue.append(
+                    {
+                        "text": text[:200],
+                        "surprise": surprise,
+                        "entropy": round(ent, 4),
+                        "ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    }
+                )
+                queue.sort(key=lambda item: float(item.get("surprise", 0.0) or 0.0), reverse=True)
+                self.meta["curiosity_queue"] = queue[:20]
+
+        if attention_triggered or ((wm_steps + 1) % 10 == 0):
+            self._save()
+
+        return {
+            "surprise": surprise,
+            "surprise_ema": wm_surprise_ema,
+            "attention_triggered": attention_triggered,
+            "entropy": round(ent, 4),
+            "wm_steps": wm_steps + 1,
+            "curiosity_queue_len": len(self.meta.get("curiosity_queue") or []),
+        }
 
     def predict_tool_probs(self, text: str, sys_state: dict[str, Any] | None = None) -> dict[str, float]:
         classes = list(self.meta.get("tool_classes") or [])
@@ -1414,5 +1498,11 @@ class NeuralEngine:
             "assoc_nodes": len(self.meta.get("assoc_nodes") or []),
             "synapses": synapse_edges,
             "world_forecast": self.predict_world_state(),
+            "working_memory": {
+                "steps": int(self.meta.get("wm_steps", 0) or 0),
+                "last_surprise": float(self.meta.get("last_surprise", 0.0) or 0.0),
+                "surprise_ema": float(self.meta.get("wm_surprise_ema", 0.0) or 0.0),
+                "curiosity_queue_len": len(self.meta.get("curiosity_queue") or []),
+            },
             "updated_at": self.meta.get("updated_at"),
         }

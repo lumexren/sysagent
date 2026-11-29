@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import json
+import os
 import time
+import uuid
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
@@ -31,9 +34,11 @@ class NeuralBrainCortex:
         self._last_heal_ts: float = 0.0
         self._last_dream_ts: float = 0.0
         self._last_habit_ts: float = 0.0
+        self._last_monologue_ts: float = 0.0
         self._flow_override: str | None = None
         self.last_heal: dict[str, Any] | None = None
         self.last_dream: dict[str, Any] | None = None
+        self.last_monologue: dict[str, Any] | None = None
         self.last_flow: dict[str, Any] = {
             "mode": "normal",
             "suppress_low_priority": False,
@@ -534,18 +539,166 @@ class NeuralBrainCortex:
 
         return suggestions[:5]
 
+    def _load_hypotheses(self) -> list[dict[str, Any]]:
+        raw = self.storage.get_memory("cortex:hypotheses")
+        if not raw:
+            return []
+        try:
+            data = json.loads(raw)
+            return data if isinstance(data, list) else []
+        except Exception:
+            return []
+
+    def _save_hypotheses(self, items: list[dict[str, Any]]) -> None:
+        try:
+            self.storage.set_memory("cortex:hypotheses", json.dumps(items[-12:], ensure_ascii=False))
+        except Exception:
+            pass
+
+    def inner_monologue_cycle(self, force: bool = False) -> dict[str, Any]:
+        """Form testable hypotheses from high-surprise curiosity items and verify them against live events."""
+        now = time.monotonic()
+        if not force and (now - self._last_monologue_ts) < 900.0:
+            return {"status": "cooldown", "last_monologue": self.last_monologue}
+        if not force and not self.last_flow.get("allow_heavy_background", True):
+            return {"status": "deferred", "reason": self.last_flow.get("mode", "focus")}
+
+        from .neural import NeuralEngine
+
+        eng = NeuralEngine(self.storage)
+        hypotheses = self._load_hypotheses()
+        recent_events: list[str] = []
+        if self.watcher is not None and hasattr(self.watcher, "get_events"):
+            try:
+                recent_events = [
+                    str(e.get("message") or "")
+                    for e in self.watcher.get_events(limit=15)
+                    if isinstance(e, dict) and e.get("message")
+                ]
+            except Exception:
+                recent_events = []
+
+        verified = 0
+        confirmed = 0
+        refuted = 0
+        for h in hypotheses:
+            if h.get("status") != "pending":
+                continue
+            verified += 1
+            h["checks"] = int(h.get("checks", 0) or 0) + 1
+            expected = str(h.get("expected_signal") or "")
+            best_sim = max(
+                (eng.feature_similarity(expected, ev_txt) for ev_txt in recent_events),
+                default=0.0,
+            )
+            if best_sim >= 0.42:
+                h["confirmed"] = int(h.get("confirmed", 0) or 0) + 1
+                if h["confirmed"] >= 2:
+                    h["status"] = "confirmed"
+                    confirmed += 1
+                    self.storage.add_lesson(
+                        "cortex_hypothesis_confirmed",
+                        str(h.get("claim") or "")[:180],
+                        expected[:200],
+                    )
+                    self.storage.add_brain_thought(
+                        "think",
+                        88,
+                        f"Hypothesis confirmed: {str(h.get('claim') or '')[:180]}",
+                    )
+            elif h["checks"] >= 6:
+                h["status"] = "refuted"
+                refuted += 1
+
+        formed = 0
+        queue = list(eng.meta.get("curiosity_queue") or [])
+        if queue:
+            top_item = queue.pop(0)
+            q_text = str(top_item.get("text") or "").strip()
+            if q_text:
+                assoc = eng.spreading_activation(q_text, top_k=3)
+                claim = f"Recurring high-surprise pattern around: {q_text[:120]}"
+                expected_sig = q_text[:160]
+                if os.environ.get("SYSAGENT_TESTING") != "1":
+                    try:
+                        from .local_mind import LocalMind, find_gguf_model
+
+                        if find_gguf_model("reasoning", strict=True):
+                            prompt = (
+                                f"Observed novel system event: {q_text}\n"
+                                f"Related associative nodes: {json.dumps(assoc, ensure_ascii=False)}\n"
+                                'Form a concise, testable hypothesis as JSON: {"claim": "...", "expected_signal": "..."}'
+                            )
+                            raw_r = LocalMind(self.storage).run_gguf_inference(
+                                prompt, preferred_role="reasoning", max_tokens=140
+                            )
+                            if raw_r and "{" in raw_r:
+                                obj = json.loads(raw_r[raw_r.find("{") : raw_r.rfind("}") + 1])
+                                if isinstance(obj, dict) and obj.get("claim") and obj.get("expected_signal"):
+                                    claim = str(obj["claim"])[:200]
+                                    expected_sig = str(obj["expected_signal"])[:200]
+                    except Exception:
+                        pass
+
+                hypotheses.append(
+                    {
+                        "id": uuid.uuid4().hex[:8],
+                        "claim": claim,
+                        "expected_signal": expected_sig,
+                        "surprise": float(top_item.get("surprise", 0.0) or 0.0),
+                        "checks": 0,
+                        "confirmed": 0,
+                        "status": "pending",
+                        "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    }
+                )
+                formed = 1
+                self.storage.add_brain_thought("think", 75, f"[inner-monologue] {claim[:200]}")
+            eng._detach_for_write()
+            eng.meta["curiosity_queue"] = queue
+            eng._save()
+
+        if formed or confirmed:
+            try:
+                eng.sync_associative_memory()
+            except Exception:
+                pass
+
+        self._save_hypotheses(hypotheses)
+        self._last_monologue_ts = now
+        summary = {
+            "status": "ok",
+            "verified": verified,
+            "confirmed": confirmed,
+            "refuted": refuted,
+            "formed": formed,
+            "active_hypotheses": sum(1 for h in hypotheses if h.get("status") == "pending"),
+            "timestamp": datetime.now().isoformat(timespec="seconds"),
+        }
+        self.last_monologue = summary
+        return summary
+
     def tick(self) -> dict[str, Any]:
-        """Run one lightweight Cortex cycle (Flow -> Predictive Healer -> Dream -> Habit Copilot)."""
+        """Run one lightweight Cortex cycle (Flow -> Predictive Healer -> Dream -> Monologue -> Habit Copilot)."""
         flow = self.evaluate_flow_state()
         heal = self.evaluate_predictive_healer(force=False, notify=not flow["suppress_low_priority"])
         dream = self.run_dream_cycle(force=False)
+        monologue = self.inner_monologue_cycle(force=False)
         habits = self.suggest_habit_automations(notify=not flow["suppress_low_priority"])
-        return {"flow": flow, "heal": heal, "dream": dream, "habit_suggestions": len(habits)}
+        return {
+            "flow": flow,
+            "heal": heal,
+            "dream": dream,
+            "monologue": monologue,
+            "habit_suggestions": len(habits),
+        }
 
     def get_status(self) -> dict[str, Any]:
         return {
             "flow": self.evaluate_flow_state(),
             "last_heal": self.last_heal,
             "last_dream": self.last_dream,
+            "last_monologue": self.last_monologue,
+            "hypotheses": self._load_hypotheses(),
             "habit_suggestions": self.suggest_habit_automations(notify=False),
         }

@@ -806,6 +806,22 @@ class SystemWatcher:
         """Dispatch an immediate `inotify` or `dbus` event to matching automations with debounce."""
         self._realtime_events_count += 1
         self.add_event("info", "info", f"[{ev.source}] {ev.event_type}: {ev.detail}")
+        if self.storage is not None:
+            try:
+                from .neural import NeuralEngine
+
+                perc = NeuralEngine(self.storage).perceive_stream_event(
+                    f"{ev.source} {ev.event_type} {ev.detail}",
+                    sys_state=self.get_health_snapshot(),
+                )
+                if perc.get("attention_triggered"):
+                    self.add_event(
+                        "health",
+                        "info",
+                        f"[neural:surprise={perc['surprise']}] {ev.detail[:140]}",
+                    )
+            except Exception:
+                pass
         if not self.storage or not self.automation_callback:
             return 0
         automations = self.storage.list_automations(enabled_only=True)

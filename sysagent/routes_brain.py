@@ -86,6 +86,20 @@ def build_brain_router(srv: Any) -> APIRouter:
         mode = (body or {}).get("mode")
         return await asyncio.to_thread(srv.brain.cortex.set_flow_override, mode)
 
+    @router.post("/api/cortex/think")
+    async def api_cortex_think() -> dict[str, Any]:
+        return await asyncio.to_thread(srv.brain.cortex.inner_monologue_cycle, True)
+
+    @router.get("/api/cortex/hypotheses")
+    async def api_cortex_hypotheses() -> dict[str, Any]:
+        from .neural import NeuralEngine
+
+        wm = NeuralEngine(srv.storage).get_status().get("working_memory")
+        return {
+            "hypotheses": srv.brain.cortex._load_hypotheses(),
+            "working_memory": wm,
+        }
+
     @router.post("/api/brain/think")
     async def api_brain_think() -> dict[str, Any]:
         return await srv.brain.think_once(force=True)
