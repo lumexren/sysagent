@@ -5,7 +5,6 @@ from __future__ import annotations
 from typing import Any
 
 import httpx
-import websockets
 
 from .config import get_settings
 
@@ -69,6 +68,8 @@ def ipc_delete(url: str, **kwargs: Any) -> httpx.Response:
 
 def ipc_ws_connect(ws_url: str, **kwargs: Any) -> Any:
     """Connect to the daemon WebSocket over the Unix Domain Socket."""
+    import websockets
+
     uds = _resolve_uds(ws_url)
     if uds:
         return websockets.unix_connect(uds, uri=ws_url, **kwargs)

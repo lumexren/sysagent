@@ -89,6 +89,21 @@ watcher.automation_callback = _run_automation
 watcher.inspect_callback = _inspect_alert
 
 
+def _trim_process_memory() -> bool:
+    """Run Python GC and return freed heap pages to the OS via glibc malloc_trim(0)."""
+    import ctypes
+    import gc
+
+    gc.collect()
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+        return True
+    except Exception:
+        return False
+
+
 def _sd_notify(state: str) -> bool:
     """Send a systemd sd_notify datagram (READY=1, WATCHDOG=1, STOPPING=1) if NOTIFY_SOCKET is set."""
     addr = os.environ.get("NOTIFY_SOCKET", "").strip()
@@ -142,12 +157,19 @@ async def lifespan(_app: FastAPI):
         async def _acp_idle_reap_loop() -> None:
             from .agy_acp import reap_idle_acp_transports
 
+            tick = 0
             while True:
                 await asyncio.sleep(60.0)
+                tick += 1
                 try:
                     await asyncio.to_thread(reap_idle_acp_transports)
                 except Exception:
                     pass
+                if tick % 5 == 0:
+                    try:
+                        await asyncio.to_thread(_trim_process_memory)
+                    except Exception:
+                        pass
 
         idle_reap_task = asyncio.create_task(_acp_idle_reap_loop())
     sock = Path(settings.socket_path)

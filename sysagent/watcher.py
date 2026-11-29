@@ -72,6 +72,8 @@ class SystemWatcher:
         self._dbus: DbusEventWatcher | None = None
         self._realtime_events_count: int = 0
         self._realtime_debounce: dict[int, float] = {}
+        self._last_slow_check_ts: float = 0.0
+        self._slow_check_interval_sec: float = 45.0
         from .notification import NotificationCenter
 
         self.notifier = NotificationCenter(settings, storage)
@@ -364,14 +366,22 @@ class SystemWatcher:
                 notify=True,
             )
 
-        self._check_failed_systemd_units()
+        now_mono = time.monotonic()
+        if (now_mono - self._last_slow_check_ts) >= self._slow_check_interval_sec:
+            self._last_slow_check_ts = now_mono
+            self._check_failed_systemd_units()
+            self._check_security_and_devices()
+            self._check_disk_maintenance()
 
-        self._check_security_and_devices()
-
-        self._check_disk_maintenance()
-
+        inotify_dirs = (
+            set(self._inotify.watched_dirs)
+            if (self._inotify is not None and self._inotify.active)
+            else set()
+        )
         newly_added: list[Path] = []
         for d_str, prev_files in list(self._dir_snapshots.items()):
+            if d_str in inotify_dirs:
+                continue
             path = Path(d_str)
             if not path.is_dir():
                 continue

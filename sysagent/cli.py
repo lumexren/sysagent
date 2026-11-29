@@ -15,14 +15,9 @@ import sys
 import uuid
 from pathlib import Path
 
-import uvicorn
-import websockets
-
-from .auth import logout_oauth, run_oauth_login
 from .config import DATA_DIR, get_settings
 from .i18n import t
 from .ipc import ipc_get, ipc_post, ipc_ws_connect
-from .self_ops import export_brain_bundle, import_brain_bundle
 from .storage import Storage
 
 
@@ -208,6 +203,8 @@ async def _send_and_stream(
     locale: str | None = None,
     model_override: str | None = None,
 ) -> str | None:
+    import websockets
+
     ws_url = _ws_url(base_url, session_id)
     loc = locale or get_settings().locale
     spin_label = ["thinking..."]
@@ -1154,6 +1151,8 @@ def main() -> None:
     if filtered_argv and filtered_argv[0] in {"serve", "chat", "status", "digest", "doctor", "plugin", "search", "events", "name", "quick", "fix", "hook", "resume", "brain", "evolve", "prompts", "local", "neural", "login", "logout", "export", "import", "top", "rollback", "mcp", "schedule", "notifications", "cortex", "self", "-h", "--help"}:
         args = parser.parse_args(filtered_argv)
         if args.subcommand == "serve":
+            import uvicorn
+
             sock = Path(settings.socket_path)
             sock.parent.mkdir(parents=True, exist_ok=True)
             sock.unlink(missing_ok=True)
@@ -1213,6 +1212,8 @@ def main() -> None:
             nq = " ".join(args.neural_query).strip() if args.neural_query else None
             _cmd_neural(settings.base_url, args.neural_action, nq, locale_override)
         elif args.subcommand == "login":
+            from .auth import run_oauth_login
+
             try:
                 tok_path = run_oauth_login(settings, args.client_secret, args.project)
                 try:
@@ -1225,14 +1226,20 @@ def main() -> None:
                 print(f"OAuth login error: {exc}", file=sys.stderr)
                 sys.exit(1)
         elif args.subcommand == "logout":
+            from .auth import logout_oauth
+
             removed = logout_oauth(settings)
             print("OAuth token removed." if removed else "No OAuth token found.")
         elif args.subcommand == "export":
+            from .self_ops import export_brain_bundle
+
             with Storage() as st_exp:
                 bundle = export_brain_bundle(st_exp)
             Path(args.file).write_text(json.dumps(bundle, indent=2, ensure_ascii=False), encoding="utf-8")
             print(f"Exported brain bundle to {args.file}")
         elif args.subcommand == "import":
+            from .self_ops import import_brain_bundle
+
             bundle = json.loads(Path(args.file).read_text(encoding="utf-8"))
             with Storage() as st_imp:
                 counts = import_brain_bundle(bundle, st_imp)

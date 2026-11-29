@@ -117,6 +117,40 @@ class DesktopAndEventBusTests(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_watcher_slow_check_throttle_inotify_skip_and_memory_trim(self) -> None:
+        import subprocess
+
+        from sysagent.server import _trim_process_memory
+
+        with tempfile.TemporaryDirectory() as td:
+            wdir = Path(td) / "w"
+            wdir.mkdir(parents=True, exist_ok=True)
+            watcher = SystemWatcher(Settings(watch_dirs=[str(wdir)]))
+            watcher._slow_check_interval_sec = 45.0
+            with (
+                patch.object(watcher, "_check_failed_systemd_units") as m_units,
+                patch.object(watcher, "_check_security_and_devices") as m_sec,
+                patch.object(watcher, "_check_disk_maintenance") as m_disk,
+            ):
+                watcher._check_once()
+                watcher._check_once()
+                self.assertEqual(m_units.call_count, 1)
+                self.assertEqual(m_sec.call_count, 1)
+                self.assertEqual(m_disk.call_count, 1)
+
+        if sys.platform.startswith("linux"):
+            self.assertTrue(_trim_process_memory())
+
+        out = subprocess.check_output(
+            [
+                sys.executable,
+                "-c",
+                "import sys, sysagent.cli; print('uvicorn' in sys.modules, 'google.genai' in sys.modules)",
+            ],
+            text=True,
+        ).strip()
+        self.assertEqual(out, "False False")
+
 
 if __name__ == "__main__":
     unittest.main()
