@@ -7,6 +7,7 @@ import json
 import os
 import socket
 import subprocess
+import sys
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -26,8 +27,9 @@ from .evolve import SelfEvolver
 from .i18n import get_translations, resolve_locale, t
 from .logging_setup import configure_logging, get_logger
 from .plugins import PluginRegistry
-from .prompts import PromptRegistry
-from .self_ops import SelfMonitor, export_brain_bundle, import_brain_bundle
+from .routes_brain import build_brain_router
+from .routes_self import build_self_router
+from .self_ops import SelfMonitor
 from .self_learn import evolve_status_summary, learn_status_summary
 from .storage import Storage
 from .watcher import SystemWatcher
@@ -405,156 +407,9 @@ async def api_sessions_resume(body: dict[str, Any] | None = None) -> dict[str, A
     }
 
 
-@router.get("/api/memories")
-async def api_memories() -> dict[str, Any]:
-    return {"memories": storage.list_memories()}
-
-
-@router.delete("/api/memories/{key}")
-async def api_delete_memory(key: str) -> dict[str, Any]:
-    return {"deleted": storage.delete_memory(key)}
-
-
-@router.get("/api/automations")
-async def api_automations() -> dict[str, Any]:
-    return {"automations": await asyncio.to_thread(storage.list_automations)}
-
-
-@router.post("/api/automations")
-async def api_create_automation(body: dict[str, Any]) -> dict[str, Any]:
-    name = str(body.get("name") or "").strip()
-    trigger_type = str(body.get("trigger_type") or "").strip()
-    trigger_value = str(body.get("trigger_value") or "").strip()
-    prompt = str(body.get("prompt") or "").strip()
-    if not (name and trigger_type and trigger_value and prompt):
-        raise HTTPException(status_code=400, detail="name, trigger_type, trigger_value, and prompt are required")
-    auto_id = await asyncio.to_thread(
-        storage.create_automation, name, trigger_type, trigger_value, prompt
-    )
-    return {"id": auto_id, "name": name, "trigger_type": trigger_type, "trigger_value": trigger_value}
-
-
-@router.post("/api/automations/{auto_id}/toggle")
-async def api_toggle_automation(auto_id: int) -> dict[str, Any]:
-    state = await asyncio.to_thread(storage.toggle_automation, auto_id)
-    if state is None:
-        raise HTTPException(status_code=404, detail="Automation not found")
-    return {"id": auto_id, "enabled": state}
-
-
-@router.delete("/api/automations/{auto_id}")
-async def api_delete_automation(auto_id: int) -> dict[str, Any]:
-    return {"deleted": await asyncio.to_thread(storage.delete_automation, auto_id)}
-
-
-@router.get("/api/brain")
-async def api_brain() -> dict[str, Any]:
-    return {
-        "enabled": settings.brain_enabled,
-        "confidence_threshold": settings.brain_confidence_threshold,
-        "quiet_hours": settings.quiet_hours,
-        "quiet_now": brain.is_quiet_hours(),
-        "questions": storage.list_brain_questions("pending"),
-        "rules": storage.list_brain_rules(),
-        "thoughts": storage.list_brain_thoughts(limit=20),
-        "cortex": await asyncio.to_thread(brain.cortex.get_status),
-    }
-
-
-@router.get("/api/cortex")
-async def api_cortex() -> dict[str, Any]:
-    return await asyncio.to_thread(brain.cortex.get_status)
-
-
-@router.post("/api/cortex/dream")
-async def api_cortex_dream() -> dict[str, Any]:
-    return await asyncio.to_thread(brain.cortex.run_dream_cycle, True)
-
-
-@router.post("/api/cortex/heal")
-async def api_cortex_heal() -> dict[str, Any]:
-    return await asyncio.to_thread(brain.cortex.evaluate_predictive_healer, True, True)
-
-
-@router.post("/api/cortex/flow")
-async def api_cortex_flow(body: dict[str, Any] | None = None) -> dict[str, Any]:
-    mode = (body or {}).get("mode")
-    return await asyncio.to_thread(brain.cortex.set_flow_override, mode)
-
-
-@router.post("/api/brain/think")
-async def api_brain_think() -> dict[str, Any]:
-    return await brain.think_once(force=True)
-
-
-@router.get("/api/brain/digest")
-async def api_brain_digest() -> dict[str, Any]:
-    return await brain.generate_daily_digest()
-
-
-@router.get("/api/brain/questions")
-async def api_brain_questions(status: str = "pending") -> dict[str, Any]:
-    return {"questions": storage.list_brain_questions(status)}
-
-
-@router.post("/api/brain/answer/{qid}")
-async def api_brain_answer(qid: int, answer_body: dict[str, Any]) -> dict[str, Any]:
-    answer_text = str(answer_body.get("answer", ""))
-    learn_rule = bool(answer_body.get("learn_rule", True))
-    try:
-        return await brain.answer_question(qid, answer_text, learn_rule=learn_rule)
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-
-
-@router.post("/api/brain/dismiss/{qid}")
-async def api_brain_dismiss(qid: int) -> dict[str, str]:
-    storage.resolve_brain_question(qid, "dismissed")
-    return {"status": "dismissed"}
-
-
-@router.get("/api/brain/rules")
-async def api_brain_rules() -> dict[str, Any]:
-    return {"rules": storage.list_brain_rules()}
-
-
-@router.put("/api/brain/rules/{rule_id}")
-async def api_update_brain_rule(rule_id: int, body: dict[str, Any]) -> dict[str, Any]:
-    ok = storage.update_brain_rule(rule_id, str(body.get("pattern", "")), str(body.get("action_policy", "")))
-    if not ok:
-        raise HTTPException(status_code=404, detail="Rule not found")
-    return {"status": "updated", "id": rule_id}
-
-
-@router.delete("/api/brain/rules/{rule_id}")
-async def api_delete_brain_rule(rule_id: int) -> dict[str, Any]:
-    return {"deleted": storage.delete_brain_rule(rule_id)}
-
-
 @router.get("/api/plugins")
 async def api_plugins() -> dict[str, Any]:
     return {"plugins": list(plugins.tools.keys()), "plugins_dir": str(plugins.plugins_dir)}
-
-
-@router.get("/api/evolve")
-async def api_evolve() -> dict[str, Any]:
-    return {
-        "enabled": settings.evolve_enabled,
-        "auto_apply": settings.evolve_auto_apply,
-        "max_cpu": settings.evolve_max_cpu,
-        "max_ram": settings.evolve_max_ram,
-        "proposals": storage.list_evolve_proposals(limit=20),
-    }
-
-
-@router.post("/api/evolve/run")
-async def api_evolve_run() -> dict[str, Any]:
-    return await evolver.evolve_once(force=True)
-
-
-@router.get("/api/evolve/proposals")
-async def api_evolve_proposals() -> dict[str, Any]:
-    return {"proposals": storage.list_evolve_proposals()}
 
 
 @router.get("/api/processes")
@@ -680,260 +535,6 @@ async def api_quick_control(action: str, body: dict[str, Any] | None = None) -> 
         raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
-
-
-@router.post("/api/evolve/apply/{proposal_id}")
-async def api_evolve_apply(proposal_id: int) -> dict[str, Any]:
-    ok = await asyncio.to_thread(evolver.apply_proposal, proposal_id)
-    if not ok:
-        raise HTTPException(status_code=400, detail="Proposal not found or failed tests")
-    return {"status": "applied", "id": proposal_id}
-
-
-@router.post("/api/evolve/reject/{proposal_id}")
-async def api_evolve_reject(proposal_id: int) -> dict[str, str]:
-    storage.update_evolve_status(proposal_id, "rejected")
-    return {"status": "rejected"}
-
-
-@router.post("/api/evolve/rollback")
-async def api_evolve_rollback() -> dict[str, Any]:
-    return {"rolled_back": await asyncio.to_thread(evolver.rollback_last_evolve)}
-
-
-@router.get("/api/self")
-async def api_self_health() -> dict[str, Any]:
-    return await asyncio.to_thread(self_monitor.get_self_health)
-
-
-@router.get("/api/self/guard")
-async def api_self_guard() -> dict[str, Any]:
-    return await asyncio.to_thread(self_guard.get_status)
-
-
-@router.post("/api/self/canary")
-async def api_self_canary() -> dict[str, Any]:
-    return await asyncio.to_thread(self_guard.run_canary_probes)
-
-
-@router.post("/api/self/calibrate")
-async def api_self_calibrate() -> dict[str, Any]:
-    return await asyncio.to_thread(self_guard.calibrate_thresholds)
-
-
-@router.post("/api/self/profile")
-async def api_self_profile() -> dict[str, Any]:
-    return await asyncio.to_thread(self_guard.run_memory_profiler)
-
-
-@router.post("/api/self/eval")
-async def api_self_eval() -> dict[str, Any]:
-    return await asyncio.to_thread(self_guard.run_eval_gate)
-
-
-@router.get("/api/self/drift")
-async def api_self_drift() -> dict[str, Any]:
-    return await asyncio.to_thread(self_guard.run_drift_audit)
-
-
-@router.get("/api/self/breakers")
-async def api_self_breakers() -> dict[str, Any]:
-    from .self_resilience import get_circuit_breaker
-
-    return {"breakers": get_circuit_breaker().snapshot()}
-
-
-@router.get("/api/self/quota")
-async def api_self_quota() -> dict[str, Any]:
-    from .self_resilience import get_quota_governor
-
-    return get_quota_governor().get_status()
-
-
-@router.get("/api/self/twin")
-async def api_self_twin() -> dict[str, Any]:
-    from .self_learn import analyze_causal_digital_twin
-
-    return await asyncio.to_thread(analyze_causal_digital_twin, storage, watcher)
-
-
-@router.get("/api/self/blast")
-async def api_self_blast(target: str = "execute_tool") -> dict[str, Any]:
-    from .evolve_ast import analyze_symbol_blast_radius
-
-    return await asyncio.to_thread(analyze_symbol_blast_radius, target, None, storage)
-
-
-@router.get("/api/self/dpo")
-async def api_self_dpo(auto_repair: bool = True) -> dict[str, Any]:
-    return await asyncio.to_thread(self_guard.audit_dpo_preferences, auto_repair)
-
-
-@router.post("/api/self/doctor")
-async def api_self_doctor() -> dict[str, Any]:
-    from .self_learn import run_doctor_auto_repair
-
-    return await asyncio.to_thread(run_doctor_auto_repair, storage, plugins)
-
-
-@router.get("/api/prompts")
-async def api_list_prompts() -> dict[str, Any]:
-    return {"prompts": PromptRegistry(storage).list_status()}
-
-
-@router.post("/api/prompts/evolve")
-async def api_prompts_evolve() -> dict[str, Any]:
-    return await evolver.evolve_prompts_once()
-
-
-@router.post("/api/prompts/{key}/rollback")
-async def api_prompts_rollback(key: str) -> dict[str, Any]:
-    res = PromptRegistry(storage).rollback_prompt(key)
-    if res.get("status") == "error":
-        raise HTTPException(status_code=404, detail=res.get("error", "Unknown prompt key"))
-    return res
-
-
-@router.post("/api/self/maintain")
-async def api_self_maintain() -> dict[str, Any]:
-    return await asyncio.to_thread(self_monitor.run_maintenance)
-
-
-@router.get("/api/local")
-async def api_local_status() -> dict[str, Any]:
-    from .local_mind import LocalMind
-
-    return LocalMind(storage).get_status()
-
-
-@router.post("/api/local/train")
-async def api_local_train(run_lora: bool = False) -> dict[str, Any]:
-    from .local_mind import LocalMind
-
-    return await asyncio.to_thread(LocalMind(storage).train, run_lora)
-
-
-@router.post("/api/local/download")
-async def api_local_download(preset: str = "qwen2.5-1.5b") -> dict[str, Any]:
-    from .local_mind import download_default_gguf
-
-    path = await asyncio.to_thread(download_default_gguf, preset)
-    return {"status": "downloaded", "preset": preset, "path": str(path)}
-
-
-@router.post("/api/local/distill")
-async def api_local_distill(count_per_teacher: int = 2) -> dict[str, Any]:
-    from .local_mind import LocalMind
-
-    return await asyncio.to_thread(LocalMind(storage).distill_from_teachers, count_per_teacher)
-
-
-@router.get("/api/local/curriculum")
-async def api_local_curriculum() -> dict[str, Any]:
-    from .local_mind import LocalMind
-
-    return await asyncio.to_thread(LocalMind(storage).build_distillation_curriculum)
-
-
-@router.get("/api/neural")
-async def api_neural_status() -> dict[str, Any]:
-    from .neural import NeuralEngine
-
-    return NeuralEngine(storage).get_status()
-
-
-@router.post("/api/neural/train")
-async def api_neural_train() -> dict[str, Any]:
-    from .neural import NeuralEngine
-
-    return await asyncio.to_thread(NeuralEngine(storage).train)
-
-
-@router.post("/api/neural/pulse")
-async def api_neural_pulse(body: dict[str, Any] | None = None) -> dict[str, Any]:
-    from .neural import NeuralEngine
-
-    q = str((body or {}).get("query") or "system status")
-    return await asyncio.to_thread(NeuralEngine(storage).pulse, q, watcher.get_health_snapshot())
-
-
-@router.get("/api/self/export")
-async def api_self_export() -> dict[str, Any]:
-    return export_brain_bundle(storage)
-
-
-@router.post("/api/self/import")
-async def api_self_import(bundle: dict[str, Any]) -> dict[str, int]:
-    counts = import_brain_bundle(bundle, storage)
-    plugins.reload()
-    return counts
-
-
-@router.get("/api/plans")
-async def api_plans() -> dict[str, Any]:
-    return {"plans": storage.list_goal_plans(limit=15)}
-
-
-@router.get("/api/lessons")
-async def api_lessons() -> dict[str, Any]:
-    return {"lessons": storage.list_lessons(limit=20)}
-
-
-@router.post("/api/undo-batch")
-async def api_undo_batch(batch_id: str | None = None) -> dict[str, Any]:
-    from .tools import execute_tool
-
-    raw = await asyncio.to_thread(
-        execute_tool,
-        "undo_batch_actions",
-        {"batch_id": batch_id} if batch_id else {},
-        watcher,
-        storage,
-        plugins,
-    )
-    return json.loads(raw) if isinstance(raw, str) else {"result": raw}
-
-
-@router.get("/api/snapshots")
-async def api_snapshots(limit: int = 15) -> dict[str, Any]:
-    from .snapshots import unified_snapshots
-
-    return await asyncio.to_thread(unified_snapshots, storage, limit)
-
-
-@router.post("/api/rollback")
-async def api_rollback(body: dict[str, Any] | None = None) -> dict[str, Any]:
-    from .snapshots import perform_rollback
-
-    payload = body or {}
-    target = str(payload.get("target", "auto"))
-    target_id = payload.get("id")
-    return await asyncio.to_thread(
-        perform_rollback,
-        target,
-        str(target_id) if target_id is not None else None,
-        storage,
-        watcher,
-        plugins,
-        evolver,
-    )
-
-
-def _run_search(term: str, limit: int = 25) -> list[dict[str, Any]]:
-    cap = max(1, min(100, int(limit or 25)))
-    results: list[dict[str, Any]] = []
-    if term:
-        low = term.lower()
-        for s in storage.list_sessions(20):
-            if low in s["title"].lower():
-                results.append({"type": "session", "title": s["title"], "detail": s["session_id"]})
-        results.extend(storage.search_knowledge(term, limit=cap))
-    return results[:cap]
-
-
-@router.get("/api/search")
-async def api_search(q: str = "", limit: int = 25) -> dict[str, Any]:
-    return {"results": await asyncio.to_thread(_run_search, q.strip(), limit)}
 
 
 @router.websocket("/ws/chat")
@@ -1070,9 +671,12 @@ async def ws_evolve(websocket: WebSocket) -> None:
 
 def create_app() -> FastAPI:
     """Create and configure the SysAgent FastAPI daemon application."""
+    srv_mod = sys.modules[__name__]
     instance = FastAPI(title="SysAgent Daemon", version=__version__, lifespan=lifespan)
     instance.middleware("http")(auth_middleware)
     instance.include_router(router)
+    instance.include_router(build_brain_router(srv_mod))
+    instance.include_router(build_self_router(srv_mod))
     instance.state.settings = settings
     instance.state.storage = storage
     instance.state.watcher = watcher

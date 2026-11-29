@@ -9,13 +9,15 @@ import os
 import shutil
 import subprocess
 import tempfile
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from . import tools_builtin as _tools_builtin  # noqa: F401
 from .config import DATA_DIR
 from .plugins import PluginRegistry
 from .storage import Storage
+from .tool_registry import ToolContext, get_tool_handler
 from .watcher import SystemWatcher
 
 
@@ -128,6 +130,19 @@ def execute_tool(
 ) -> str | list[dict[str, Any]]:
     """Execute a tool synchronously and return a JSON string or multimodal list."""
     try:
+        reg_handler = get_tool_handler(name)
+        if reg_handler is not None:
+            return reg_handler(
+                ToolContext(
+                    args=arguments,
+                    watcher=watcher,
+                    storage=storage,
+                    plugins=plugins,
+                    auth=auth,
+                    batch_id=batch_id,
+                )
+            )
+
         if name == "run_command":
             cmd = str(arguments["command"])
             cwd = str(_resolve(arguments["cwd"])) if arguments.get("cwd") else str(Path.home())
@@ -318,9 +333,6 @@ def execute_tool(
                     break
             return json.dumps({"matches": matches}, ensure_ascii=False)
 
-        if name == "system_status":
-            return json.dumps(watcher.get_health_snapshot(), ensure_ascii=False)
-
         if name == "list_processes":
             import psutil
 
@@ -368,62 +380,6 @@ def execute_tool(
                 if len(units) >= limit:
                     break
             return json.dumps({"state": state, "user_only": bool(arguments.get("user_only")), "units": units}, ensure_ascii=False)
-
-        if name == "list_events":
-            limit = int(arguments.get("limit") or 20)
-            return json.dumps(
-                {"events": watcher.get_events(limit=limit)}, ensure_ascii=False
-            )
-
-        if name == "send_notification":
-            watcher._send_desktop_notification(
-                str(arguments["title"]), str(arguments["body"])
-            )
-            return json.dumps({"status": "sent"}, ensure_ascii=False)
-
-        if name == "remember_fact":
-            expires_at = arguments.get("expires_at")
-            storage.set_memory(
-                str(arguments["key"]),
-                str(arguments["value"]),
-                expires_at=str(expires_at) if expires_at else None,
-            )
-            return json.dumps({"status": "saved", "key": arguments["key"]}, ensure_ascii=False)
-
-        if name == "recall_memories":
-            include_expired = bool(arguments.get("include_expired", False))
-            return json.dumps(
-                {"memories": storage.list_memories(include_expired=include_expired)},
-                ensure_ascii=False,
-            )
-
-        if name == "forget_memory":
-            deleted = storage.delete_memory(str(arguments["key"]))
-            return json.dumps({"deleted": deleted}, ensure_ascii=False)
-
-        if name == "create_automation":
-            auto_id = storage.create_automation(
-                str(arguments["name"]),
-                str(arguments["trigger_type"]),
-                str(arguments["trigger_value"]),
-                str(arguments["prompt"]),
-            )
-            return json.dumps({"status": "created", "id": auto_id}, ensure_ascii=False)
-
-        if name == "list_automations":
-            return json.dumps({"automations": storage.list_automations()}, ensure_ascii=False)
-
-        if name == "delete_automation":
-            deleted = storage.delete_automation(int(arguments["automation_id"]))
-            return json.dumps({"deleted": deleted}, ensure_ascii=False)
-
-        if name == "read_clipboard":
-            for cmd in (["wl-paste", "--no-newline"], ["xclip", "-o", "-selection", "clipboard"], ["xsel", "-ob"]):
-                if shutil.which(cmd[0]):
-                    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
-                    if proc.returncode == 0:
-                        return json.dumps({"clipboard": proc.stdout[:6000]}, ensure_ascii=False)
-            return json.dumps({"error": "No clipboard content or clipboard tool unavailable."}, ensure_ascii=False)
 
         if name == "take_screenshot":
             with tempfile.NamedTemporaryFile(suffix=".png", prefix="sysagent_shot_", delete=False) as tf:
@@ -519,10 +475,6 @@ def execute_tool(
                 return _report(True, "", app=val)
             return json.dumps({"error": f"Unsupported desktop_control action: {action}"})
 
-        if name == "list_audit_log":
-            limit = int(arguments.get("limit") or 20)
-            return json.dumps({"audit_log": storage.list_audit_log(limit=limit)}, ensure_ascii=False)
-
         if name == "undo_last_action":
             item = storage.get_latest_undoable()
             if not item:
@@ -591,22 +543,6 @@ def execute_tool(
             storage.record_file_backup("trash_file", str(p), True, str(dest), batch_id=batch_id)
             return json.dumps({"status": "trashed", "original_path": str(p), "trash_path": str(dest), "batch_id": batch_id}, ensure_ascii=False)
 
-        if name == "search_memory_and_history":
-            q = str(arguments["query"]).strip()
-            limit = min(40, max(1, int(arguments.get("limit") or 15)))
-            hits = storage.search_knowledge(q, limit=limit)
-            return json.dumps({"query": q, "results": hits}, ensure_ascii=False)
-
-        if name == "kg_add_relation":
-            storage.add_kg_edge(
-                str(arguments["subject"]), str(arguments["relation"]), str(arguments["object"])
-            )
-            return json.dumps({"status": "saved"}, ensure_ascii=False)
-
-        if name == "kg_query":
-            edges = storage.query_kg(arguments.get("entity"))
-            return json.dumps({"relations": edges}, ensure_ascii=False)
-
         if name == "run_parallel_workers":
             import asyncio
             from .workers import WorkerPool
@@ -641,33 +577,6 @@ def execute_tool(
             from .self_learn import inject_plugin_skills_to_local_mind
             inject_plugin_skills_to_local_mind(storage, plugins)
             return json.dumps({"status": "forged", "path": str(dest), "loaded_plugin_tools": count}, ensure_ascii=False)
-
-        if name == "record_lesson":
-            lid = storage.add_lesson(
-                str(arguments["context"]), str(arguments["insight"]), str(arguments["resolution"])
-            )
-            return json.dumps({"status": "recorded", "id": lid}, ensure_ascii=False)
-
-        if name == "create_goal_plan":
-            steps = [{"title": str(s), "status": "pending", "note": ""} for s in (arguments.get("steps") or [])]
-            pid = storage.create_goal_plan(str(arguments["goal"]), json.dumps(steps, ensure_ascii=False))
-            return json.dumps({"status": "created", "plan_id": pid, "steps": steps}, ensure_ascii=False)
-
-        if name == "update_goal_step":
-            plan = storage.get_goal_plan(int(arguments["plan_id"]))
-            if not plan:
-                return json.dumps({"error": "Plan not found"})
-            steps = json.loads(plan["steps_json"])
-            idx = int(arguments["step_index"])
-            if idx < 0 or idx >= len(steps):
-                return json.dumps({"error": f"Invalid step_index {idx}"})
-            steps[idx]["status"] = str(arguments["status"])
-            if arguments.get("note"):
-                steps[idx]["note"] = str(arguments["note"])
-            all_done = all(s["status"] in {"done", "skipped"} for s in steps)
-            overall = "completed" if all_done else "active"
-            storage.update_goal_plan(plan["id"], json.dumps(steps, ensure_ascii=False), overall)
-            return json.dumps({"status": "updated", "plan_status": overall, "steps": steps}, ensure_ascii=False)
 
         if name == "web_search":
             import html as _html
@@ -770,21 +679,6 @@ def execute_tool(
             text = _re.sub(r"<[^>]+>", " ", _html.unescape(text))
             text = _re.sub(r"\s+", " ", text).strip()
             return json.dumps({"url": final_url, "status_code": status_code, "text": text[:5000]}, ensure_ascii=False)
-
-        if name == "start_focus_timer":
-            mins = max(1, int(arguments["minutes"]))
-            label = str(arguments.get("label") or f"Focus ({mins}m)")
-            ends_at = (datetime.now() + timedelta(minutes=mins)).strftime("%Y-%m-%d %H:%M:%S")
-            tid = storage.create_focus_timer(label, ends_at)
-            return json.dumps({"status": "started", "id": tid, "label": label, "ends_at": ends_at}, ensure_ascii=False)
-
-        if name == "get_app_usage":
-            date_str = arguments.get("date")
-            return json.dumps({"usage": storage.get_app_usage(date_str)}, ensure_ascii=False)
-
-        if name == "reload_plugins":
-            count = plugins.reload() if plugins else 0
-            return json.dumps({"status": "reloaded", "plugin_tools": count})
 
         if name == "inspect_self_component":
             _CANONICAL_COMPONENTS = (

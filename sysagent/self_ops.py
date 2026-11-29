@@ -17,6 +17,7 @@ import psutil
 from .config import Settings
 from .plugins import PLUGINS_DIR, PluginRegistry
 from .storage import Storage
+from .tool_registry import get_cacheable_tool_names
 from .tools import get_all_tool_declarations
 from .watcher import SystemWatcher
 
@@ -254,8 +255,11 @@ class ToolCache:
             self._tool_ttls.update(new_ttls)
         return dict(self._tool_ttls)
 
+    def _is_cacheable(self, name: str) -> bool:
+        return name in self.CACHEABLE or name in get_cacheable_tool_names()
+
     def get(self, name: str, args: dict[str, Any]) -> Any | None:
-        if name not in self.CACHEABLE:
+        if not self._is_cacheable(name):
             return None
         key = f"{name}:{json.dumps(args, sort_keys=True)}"
         eff_ttl = self.get_ttl(name)
@@ -269,7 +273,7 @@ class ToolCache:
         return None
 
     def set(self, name: str, args: dict[str, Any], value: Any) -> None:
-        if name not in self.CACHEABLE:
+        if not self._is_cacheable(name):
             return
         key = f"{name}:{json.dumps(args, sort_keys=True)}"
         now = time.monotonic()

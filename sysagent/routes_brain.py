@@ -1,0 +1,155 @@
+"""Brain, memory, automation, cortex, and knowledge-search API routes."""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+
+from fastapi import APIRouter, HTTPException
+
+
+def build_brain_router(srv: Any) -> APIRouter:
+    """Create the APIRouter for memories, automations, brain/cortex, plans, lessons, and search."""
+    router = APIRouter()
+
+    @router.get("/api/memories")
+    async def api_memories() -> dict[str, Any]:
+        return {"memories": srv.storage.list_memories()}
+
+    @router.delete("/api/memories/{key}")
+    async def api_delete_memory(key: str) -> dict[str, Any]:
+        return {"deleted": srv.storage.delete_memory(key)}
+
+    @router.get("/api/automations")
+    async def api_automations() -> dict[str, Any]:
+        return {"automations": await asyncio.to_thread(srv.storage.list_automations)}
+
+    @router.post("/api/automations")
+    async def api_create_automation(body: dict[str, Any]) -> dict[str, Any]:
+        name = str(body.get("name") or "").strip()
+        trigger_type = str(body.get("trigger_type") or "").strip()
+        trigger_value = str(body.get("trigger_value") or "").strip()
+        prompt = str(body.get("prompt") or "").strip()
+        if not (name and trigger_type and trigger_value and prompt):
+            raise HTTPException(
+                status_code=400,
+                detail="name, trigger_type, trigger_value, and prompt are required",
+            )
+        auto_id = await asyncio.to_thread(
+            srv.storage.create_automation, name, trigger_type, trigger_value, prompt
+        )
+        return {
+            "id": auto_id,
+            "name": name,
+            "trigger_type": trigger_type,
+            "trigger_value": trigger_value,
+        }
+
+    @router.post("/api/automations/{auto_id}/toggle")
+    async def api_toggle_automation(auto_id: int) -> dict[str, Any]:
+        state = await asyncio.to_thread(srv.storage.toggle_automation, auto_id)
+        if state is None:
+            raise HTTPException(status_code=404, detail="Automation not found")
+        return {"id": auto_id, "enabled": state}
+
+    @router.delete("/api/automations/{auto_id}")
+    async def api_delete_automation(auto_id: int) -> dict[str, Any]:
+        return {"deleted": await asyncio.to_thread(srv.storage.delete_automation, auto_id)}
+
+    @router.get("/api/brain")
+    async def api_brain() -> dict[str, Any]:
+        return {
+            "enabled": srv.settings.brain_enabled,
+            "confidence_threshold": srv.settings.brain_confidence_threshold,
+            "quiet_hours": srv.settings.quiet_hours,
+            "quiet_now": srv.brain.is_quiet_hours(),
+            "questions": srv.storage.list_brain_questions("pending"),
+            "rules": srv.storage.list_brain_rules(),
+            "thoughts": srv.storage.list_brain_thoughts(limit=20),
+            "cortex": await asyncio.to_thread(srv.brain.cortex.get_status),
+        }
+
+    @router.get("/api/cortex")
+    async def api_cortex() -> dict[str, Any]:
+        return await asyncio.to_thread(srv.brain.cortex.get_status)
+
+    @router.post("/api/cortex/dream")
+    async def api_cortex_dream() -> dict[str, Any]:
+        return await asyncio.to_thread(srv.brain.cortex.run_dream_cycle, True)
+
+    @router.post("/api/cortex/heal")
+    async def api_cortex_heal() -> dict[str, Any]:
+        return await asyncio.to_thread(srv.brain.cortex.evaluate_predictive_healer, True, True)
+
+    @router.post("/api/cortex/flow")
+    async def api_cortex_flow(body: dict[str, Any] | None = None) -> dict[str, Any]:
+        mode = (body or {}).get("mode")
+        return await asyncio.to_thread(srv.brain.cortex.set_flow_override, mode)
+
+    @router.post("/api/brain/think")
+    async def api_brain_think() -> dict[str, Any]:
+        return await srv.brain.think_once(force=True)
+
+    @router.get("/api/brain/digest")
+    async def api_brain_digest() -> dict[str, Any]:
+        return await srv.brain.generate_daily_digest()
+
+    @router.get("/api/brain/questions")
+    async def api_brain_questions(status: str = "pending") -> dict[str, Any]:
+        return {"questions": srv.storage.list_brain_questions(status)}
+
+    @router.post("/api/brain/answer/{qid}")
+    async def api_brain_answer(qid: int, answer_body: dict[str, Any]) -> dict[str, Any]:
+        answer_text = str(answer_body.get("answer", ""))
+        learn_rule = bool(answer_body.get("learn_rule", True))
+        try:
+            return await srv.brain.answer_question(qid, answer_text, learn_rule=learn_rule)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.post("/api/brain/dismiss/{qid}")
+    async def api_brain_dismiss(qid: int) -> dict[str, str]:
+        srv.storage.resolve_brain_question(qid, "dismissed")
+        return {"status": "dismissed"}
+
+    @router.get("/api/brain/rules")
+    async def api_brain_rules() -> dict[str, Any]:
+        return {"rules": srv.storage.list_brain_rules()}
+
+    @router.put("/api/brain/rules/{rule_id}")
+    async def api_update_brain_rule(rule_id: int, body: dict[str, Any]) -> dict[str, Any]:
+        ok = srv.storage.update_brain_rule(
+            rule_id, str(body.get("pattern", "")), str(body.get("action_policy", ""))
+        )
+        if not ok:
+            raise HTTPException(status_code=404, detail="Rule not found")
+        return {"status": "updated", "id": rule_id}
+
+    @router.delete("/api/brain/rules/{rule_id}")
+    async def api_delete_brain_rule(rule_id: int) -> dict[str, Any]:
+        return {"deleted": srv.storage.delete_brain_rule(rule_id)}
+
+    @router.get("/api/plans")
+    async def api_plans() -> dict[str, Any]:
+        return {"plans": srv.storage.list_goal_plans(limit=15)}
+
+    @router.get("/api/lessons")
+    async def api_lessons() -> dict[str, Any]:
+        return {"lessons": srv.storage.list_lessons(limit=20)}
+
+    def _run_search(term: str, limit: int = 25) -> list[dict[str, Any]]:
+        cap = max(1, min(100, int(limit or 25)))
+        results: list[dict[str, Any]] = []
+        if term:
+            low = term.lower()
+            for s in srv.storage.list_sessions(20):
+                if low in s["title"].lower():
+                    results.append({"type": "session", "title": s["title"], "detail": s["session_id"]})
+            results.extend(srv.storage.search_knowledge(term, limit=cap))
+        return results[:cap]
+
+    @router.get("/api/search")
+    async def api_search(q: str = "", limit: int = 25) -> dict[str, Any]:
+        return {"results": await asyncio.to_thread(_run_search, q.strip(), limit)}
+
+    return router

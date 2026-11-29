@@ -301,7 +301,9 @@ def assess_tool_call(
     if tool_name == "desktop_control" and str(arguments.get("action")) == "launch_app":
         return SafetyAssessment(True, f"Launch application: {arguments.get('value', '')}", "moderate")
 
-    if tool_name in SAFE_TOOLS:
+    from .tool_registry import get_safe_tool_names
+
+    if tool_name in SAFE_TOOLS or tool_name in get_safe_tool_names():
         return SafetyAssessment(False, "Read-only / non-destructive tool", "safe")
 
     if tool_name in {"write_file", "edit_file"}:
