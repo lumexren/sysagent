@@ -170,6 +170,28 @@ class DesktopAndEventBusTests(unittest.TestCase):
         self.assertIn("ACTIVE MODEL: gemini-3.8-flash", prompt_txt)
         self.assertIn("reply naturally and directly", prompt_txt)
 
+    def test_local_gguf_perf_flags_sampling_and_hysteresis(self) -> None:
+        from sysagent.local_gguf import _LocalGGUFMixin
+        from sysagent.local_inference import _llama_server_perf_flags
+
+        flags = _llama_server_perf_flags()
+        self.assertEqual(flags, ["-fa", "on", "-ctk", "q8_0", "-ctv", "q8_0", "--cache-reuse", "256"])
+
+        chat_p = _LocalGGUFMixin._build_sampling_params("chat")
+        self.assertEqual(chat_p["temperature"], 0.55)
+        self.assertEqual(chat_p["min_p"], 0.05)
+        self.assertEqual(chat_p["repeat_penalty"], 1.08)
+        self.assertTrue(chat_p["cache_prompt"])
+        self.assertEqual(chat_p["chat_template_kwargs"], {"enable_thinking": False})
+
+        reason_p = _LocalGGUFMixin._build_sampling_params("reasoning")
+        self.assertEqual(reason_p["temperature"], 0.15)
+        self.assertNotIn("chat_template_kwargs", reason_p)
+
+        tool_p = _LocalGGUFMixin._build_sampling_params("chat", with_tools=True)
+        self.assertEqual(tool_p["temperature"], 0.15)
+        self.assertNotIn("chat_template_kwargs", tool_p)
+
 
 if __name__ == "__main__":
     unittest.main()

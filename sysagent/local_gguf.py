@@ -24,6 +24,23 @@ class _LocalGGUFMixin:
     storage: Any
     weights: dict[str, Any]
 
+    @staticmethod
+    def _build_sampling_params(role: str, *, with_tools: bool = False) -> dict[str, Any]:
+        """Return role-tuned sampling, KV prompt caching, and thinking-control parameters."""
+        params: dict[str, Any] = {
+            "cache_prompt": True,
+            "min_p": 0.05,
+        }
+        if with_tools or role in {"coding", "reasoning"}:
+            params["temperature"] = 0.15
+            params["repeat_penalty"] = 1.05
+        else:
+            params["temperature"] = 0.55
+            params["repeat_penalty"] = 1.08
+        if role != "reasoning" and not with_tools:
+            params["chat_template_kwargs"] = {"enable_thinking": False}
+        return params
+
     def _ensure_llama_server(self, gguf: Path, mmproj: Path | None = None) -> str | None:
         """Lazily start or reuse a warm `llama-server` process on 127.0.0.1:8769 for fast GPU inference."""
         return ensure_llama_server(gguf, mmproj=mmproj)
@@ -198,12 +215,13 @@ class _LocalGGUFMixin:
                 if not srv_url:
                     return None
                 try:
+                    role_name = _lm.classify_gguf_role(gguf)
                     resp = httpx.post(
                         f"{srv_url}/v1/chat/completions",
                         json={
                             "messages": messages,
-                            "temperature": 0.2,
                             "max_tokens": max_tokens,
+                            **self._build_sampling_params(role_name),
                         },
                         timeout=60,
                     )
@@ -434,9 +452,9 @@ class _LocalGGUFMixin:
                             f"{srv_url}/v1/chat/completions",
                             json={
                                 "messages": messages,
-                                "temperature": 0.2,
                                 "max_tokens": 1024,
                                 "stream": True,
+                                **self._build_sampling_params(target_role),
                             },
                             timeout=60,
                         ) as resp:
@@ -590,9 +608,9 @@ class _LocalGGUFMixin:
 
             payload: dict[str, Any] = {
                 "messages": messages,
-                "temperature": 0.15,
                 "max_tokens": 1024,
                 "stream": on_delta is not None,
+                **self._build_sampling_params(_lm.classify_gguf_role(specialist), with_tools=bool(oai_tools)),
             }
             if oai_tools:
                 payload["tools"] = oai_tools

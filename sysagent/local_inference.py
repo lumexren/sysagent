@@ -334,9 +334,9 @@ def choose_model_with_hysteresis(
     """Keep a recently warm compatible model on short/general prompts to avoid swap latency."""
     if hysteresis_sec is None:
         try:
-            hyst = max(0.0, float(os.environ.get("SYSAGENT_WARM_HYSTERESIS_SEC", "90") or "90"))
+            hyst = max(0.0, float(os.environ.get("SYSAGENT_WARM_HYSTERESIS_SEC", "180") or "180"))
         except ValueError:
-            hyst = 90.0
+            hyst = 180.0
     else:
         hyst = max(0.0, float(hysteresis_sec))
 
@@ -384,6 +384,21 @@ def unload_idle_servers(idle_sec: float = 120.0) -> bool:
         return _release_all_warm_models()
     finally:
         _INFERENCE_LOCK.release()
+
+
+def _llama_server_perf_flags() -> list[str]:
+    """Return Flash Attention, quantized KV cache, and KV cache-reuse flags for llama-server."""
+    flags: list[str] = []
+    fa = os.environ.get("SYSAGENT_LOCAL_FLASH_ATTN", "on").strip()
+    if fa and fa.lower() != "off":
+        flags.extend(["-fa", fa])
+    kv = os.environ.get("SYSAGENT_LOCAL_KV_TYPE", "q8_0").strip()
+    if kv and kv.lower() not in {"f16", "off", "none"}:
+        flags.extend(["-ctk", kv, "-ctv", kv])
+    reuse = os.environ.get("SYSAGENT_LOCAL_CACHE_REUSE", "256").strip()
+    if reuse.isdigit() and int(reuse) > 0:
+        flags.extend(["--cache-reuse", reuse])
+    return flags
 
 
 def ensure_llama_server(
@@ -449,6 +464,7 @@ def ensure_llama_server(
                 "127.0.0.1",
                 "--port",
                 str(port),
+                *_llama_server_perf_flags(),
             ]
             _AUX_SERVER_PROC = subprocess.Popen(
                 cmd,
@@ -497,6 +513,7 @@ def ensure_llama_server(
             "127.0.0.1",
             "--port",
             str(port),
+            *_llama_server_perf_flags(),
         ]
         if mmproj_str:
             cmd.extend(["--mmproj", mmproj_str])
