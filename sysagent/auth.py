@@ -75,6 +75,7 @@ class _AgyCliInteractions:
         system_instruction: str | None,
         tools: list[dict[str, Any]] | None,
         prev_id: str | None,
+        model_name: str = "",
     ) -> tuple[str, list[str]]:
         history = list(self._history.get(prev_id or "", []))
         if isinstance(input_data, list):
@@ -89,8 +90,11 @@ class _AgyCliInteractions:
             history.append(f"USER INPUT:\n{input_data}")
 
         parts: list[str] = [
-            "IMPORTANT: Answer directly from the prompt context below without invoking any built-in IDE/workspace tools."
+            "IMPORTANT: Answer directly as the assistant defined in SYSTEM INSTRUCTION below without invoking any built-in IDE/workspace tools. "
+            "For greetings, casual chat, or questions about your name/model, reply naturally and directly in the user's language without asking for a file, command, or task."
         ]
+        if model_name:
+            parts.append(f"ACTIVE MODEL: {model_name}")
         if system_instruction:
             parts.append(f"SYSTEM INSTRUCTION:\n{system_instruction.strip()}")
         if tools:
@@ -101,11 +105,11 @@ class _AgyCliInteractions:
                 + compact_tool_schemas(tools)
                 + "\n\nTOOL CALLING PROTOCOL:\n"
                 "You can chain multiple tool-calling rounds (e.g. inspect files/logs -> edit/run -> verify tests) before writing a final reply.\n"
-                "Whenever you need to invoke one or more tools from AVAILABLE TOOLS before answering, respond ONLY with valid JSON in this exact format (all parameters inside \"arguments\"):\n"
+                "ONLY when the user's request actually requires inspecting the system, files, or running commands, respond ONLY with valid JSON in this exact format (all parameters inside \"arguments\"):\n"
                 '{"__tool_calls__": [{"name": "<tool_name>", "arguments": {<args>}}]}\n'
                 "NEVER stop after inspecting just one item to announce what you will do next; emit the next `__tool_calls__` JSON immediately.\n"
                 "For modifying existing files, ALWAYS prefer `edit_file(path, target, replacement)` over `write_file` or helper patch scripts.\n"
-                "Only respond with plain text (not JSON) once the entire requested task is complete and verified."
+                "For normal conversation or once the task is complete, respond directly in plain text (not JSON)."
             )
         if len(history) > 12:
             history = history[-12:]
@@ -229,7 +233,11 @@ class _AgyCliInteractions:
         t_level = str((generation_config or {}).get("thinking_level", "low"))
         agy_model = _resolve_agy_model(model, t_level)
         full_prompt, history = self._build_prompt(
-            input, system_instruction, tools, previous_interaction_id
+            input,
+            system_instruction,
+            tools,
+            previous_interaction_id,
+            model_name=model or agy_model,
         )
         new_id = f"agy-{uuid.uuid4().hex[:10]}"
         session_key = self._acp_session_keys.get(previous_interaction_id or "") or f"sess-{uuid.uuid4().hex[:10]}"

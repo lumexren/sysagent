@@ -65,6 +65,8 @@ def choose_model(
     user_message: str, settings: Settings, storage: Storage | None = None
 ) -> str:
     """Adaptive model router: combine NeuralEngine heads, LocalMind, and Brain-learned complex cues."""
+    if (settings.model or "").strip().lower() == "local-mind":
+        return "local-mind"
     msg = user_message.strip()
     words = msg.split()
     complex_cues = storage.get_learned_cues().get("complex", []) if storage is not None else []

@@ -313,7 +313,7 @@ class SelfAwarenessAndMultiStepTests(unittest.TestCase):
 
             # 1) Judge returns true -> run_turn nudges, calls inspect_self_component, and updates NeuralEngine stall_samples
             watcher = SimpleNamespace(current_context="normal", _send_desktop_notification=MagicMock())
-            am = AgentManager(Settings(), watcher, st, PluginRegistry(), MagicMock(is_configured=True))
+            am = AgentManager(Settings(model="gemini-4-neon"), watcher, st, PluginRegistry(), MagicMock(is_configured=True))
             calls: list[dict[str, object]] = []
             nn_file = self.root / "nn_stall.npz"
             nn_meta = self.root / "nn_stall.json"
@@ -664,7 +664,7 @@ class SelfAwarenessAndMultiStepTests(unittest.TestCase):
             valid_target = self.root / "real_note.txt"
             valid_target.write_text("self-healed content", encoding="utf-8")
             watcher = SimpleNamespace(current_context="normal", _send_desktop_notification=MagicMock())
-            am = AgentManager(Settings(), watcher, st, PluginRegistry(), MagicMock(is_configured=True))
+            am = AgentManager(Settings(model="gemini-4-neon"), watcher, st, PluginRegistry(), MagicMock(is_configured=True))
             turn_steps = [
                 SimpleNamespace(
                     id="h1",
@@ -828,7 +828,7 @@ class SelfAwarenessAndMultiStepTests(unittest.TestCase):
             self.assertIn("return (42", target_py.read_text(encoding="utf-8"))
 
             watcher = SimpleNamespace(current_context="normal", _send_desktop_notification=MagicMock())
-            am = AgentManager(Settings(), watcher, st, PluginRegistry(), MagicMock(is_configured=True))
+            am = AgentManager(Settings(model="gemini-4-neon"), watcher, st, PluginRegistry(), MagicMock(is_configured=True))
             recorded_calls = [{"name": "edit_file", "arguments": {"path": str(target_py)}}]
             tx_res = am.verify_and_transactional_rollback(recorded_calls, batch_id, user_message="edit tx_demo.py")
             self.assertTrue(tx_res["rolled_back"])
@@ -908,7 +908,7 @@ class SelfAwarenessAndMultiStepTests(unittest.TestCase):
                 reason="Use inspect_self_component for prompt inspection",
             )
             watcher = SimpleNamespace(current_context="normal", _send_desktop_notification=MagicMock())
-            am = AgentManager(Settings(), watcher, st, PluginRegistry(), MagicMock(is_configured=True))
+            am = AgentManager(Settings(model="gemini-4-neon"), watcher, st, PluginRegistry(), MagicMock(is_configured=True))
             turn_seq = [
                 SimpleNamespace(
                     id="ac1",

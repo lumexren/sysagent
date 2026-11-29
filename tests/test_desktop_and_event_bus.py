@@ -151,6 +151,25 @@ class DesktopAndEventBusTests(unittest.TestCase):
         ).strip()
         self.assertEqual(out, "False False")
 
+    def test_local_mind_routing_casual_chat_and_acp_persona_prompt(self) -> None:
+        from sysagent.auth import _AgyCliInteractions
+        from sysagent.self_ops import choose_model
+
+        st_cfg = Settings(model="local-mind", light_model="gemini-3.8-flash")
+        self.assertEqual(choose_model("naber", st_cfg), "local-mind")
+        self.assertEqual(choose_model("hangi modelsin adını söyle", st_cfg), "local-mind")
+
+        cli = _AgyCliInteractions("/usr/bin/agy")
+        prompt_txt, _ = cli._build_prompt(
+            "hangi modelsin",
+            "You are Vex.",
+            [],
+            None,
+            model_name="gemini-3.8-flash",
+        )
+        self.assertIn("ACTIVE MODEL: gemini-3.8-flash", prompt_txt)
+        self.assertIn("reply naturally and directly", prompt_txt)
+
 
 if __name__ == "__main__":
     unittest.main()
