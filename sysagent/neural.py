@@ -420,42 +420,63 @@ class NeuralEngine:
         B = X.shape[0]
         n_tools = len(tool_classes)
         n_roles = self.weights["W_role"].shape[1]
-        tool_mask = y_tool >= 0
-        tool_rows = np.where(tool_mask)[0]
-        n_trows = max(1, len(tool_rows))
 
-        Y_tool_oh = np.zeros((B, n_tools), dtype=np.float32)
-        if len(tool_rows):
-            Y_tool_oh[tool_rows, y_tool[tool_rows]] = 1.0
-        Y_role_oh = np.zeros((B, n_roles), dtype=np.float32)
-        Y_role_oh[np.arange(B), y_role] = 1.0
+        if B >= 12:
+            val_mask = (np.arange(B) % 7) == 0
+            tr_idx = np.where(~val_mask)[0]
+            va_idx = np.where(val_mask)[0]
+        else:
+            tr_idx = np.arange(B)
+            va_idx = np.arange(B)
 
-        X_val, y_val = self._build_patch_critic_data()
+        X_tr = X[tr_idx]
+        y_tool_tr = y_tool[tr_idx]
+        y_role_tr = y_role[tr_idx]
+        B_tr = len(tr_idx)
+
+        tool_mask_tr = y_tool_tr >= 0
+        tool_rows_tr = np.where(tool_mask_tr)[0]
+        n_trows_tr = max(1, len(tool_rows_tr))
+
+        Y_tool_oh = np.zeros((B_tr, n_tools), dtype=np.float32)
+        if len(tool_rows_tr):
+            Y_tool_oh[tool_rows_tr, y_tool_tr[tool_rows_tr]] = 1.0
+        Y_role_oh = np.zeros((B_tr, n_roles), dtype=np.float32)
+        Y_role_oh[np.arange(B_tr), y_role_tr] = 1.0
+
+        # Smoothed inverse-frequency class weights for imbalanced roles
+        rc = np.bincount(y_role_tr, minlength=n_roles).astype(np.float32)
+        rw = np.clip(float(max(1, B_tr)) / np.maximum(1.0, rc * max(1, n_roles)), 0.5, 2.5)
+        sample_rw = (rw[y_role_tr] / max(1e-6, float(rw[y_role_tr].mean()))).astype(np.float32)
+
+        X_val_p, y_val_p = self._build_patch_critic_data()
 
         initial_loss: float | None = None
         last_loss = 0.0
         grad_norm = 0.0
 
         for step in range(1, max(1, epochs) + 1):
-            cache = self._forward(X)
+            cache = self._forward(X_tr)
             probs_t = cache["probs_tool"]
             probs_r = cache["probs_role"]
 
             loss_t = (
-                -float(np.log(np.clip(probs_t[tool_rows, y_tool[tool_rows]], 1e-8, 1.0)).mean())
-                if len(tool_rows)
+                -float(np.log(np.clip(probs_t[tool_rows_tr, y_tool_tr[tool_rows_tr]], 1e-8, 1.0)).mean())
+                if len(tool_rows_tr)
                 else 0.0
             )
-            loss_r = -float(np.log(np.clip(probs_r[np.arange(B), y_role], 1e-8, 1.0)).mean())
+            loss_r = -float(
+                (sample_rw * np.log(np.clip(probs_r[np.arange(B_tr), y_role_tr], 1e-8, 1.0))).mean()
+            )
             loss = loss_t + 0.35 * loss_r
             if initial_loss is None:
                 initial_loss = round(loss, 4)
             last_loss = round(loss, 4)
 
             dlogits_t = np.zeros_like(probs_t)
-            if len(tool_rows):
-                dlogits_t[tool_rows] = (probs_t[tool_rows] - Y_tool_oh[tool_rows]) / float(n_trows)
-            dlogits_r = 0.35 * (probs_r - Y_role_oh) / float(max(1, B))
+            if len(tool_rows_tr):
+                dlogits_t[tool_rows_tr] = (probs_t[tool_rows_tr] - Y_tool_oh[tool_rows_tr]) / float(n_trows_tr)
+            dlogits_r = 0.35 * ((probs_r - Y_role_oh) * sample_rw[:, None]) / float(max(1, B_tr))
 
             h2 = cache["h2"]
             h1 = cache["h1"]
@@ -478,7 +499,7 @@ class NeuralEngine:
                 - dz1_hat.sum(axis=-1, keepdims=True)
                 - z1_hat * (dz1_hat * z1_hat).sum(axis=-1, keepdims=True)
             )
-            dW1 = X.T @ dz1
+            dW1 = X_tr.T @ dz1
             db1 = dz1.sum(axis=0)
 
             grads: dict[str, np.ndarray] = {
@@ -492,9 +513,9 @@ class NeuralEngine:
                 "b_role": db_role,
             }
 
-            if X_val is not None and y_val is not None and len(X_val) >= 2:
-                vc = self._forward(X_val)
-                dz_v = (vc["probs_val"] - y_val) / float(len(X_val))
+            if X_val_p is not None and y_val_p is not None and len(X_val_p) >= 2:
+                vc = self._forward(X_val_p)
+                dz_v = (vc["probs_val"] - y_val_p) / float(len(X_val_p))
                 grads["W_val"] = vc["h2"].T @ dz_v
                 grads["b_val"] = dz_v.sum(axis=0)
 
@@ -514,6 +535,7 @@ class NeuralEngine:
                     self.weights[k] *= 1.0 - lr * WEIGHT_DECAY
                 self.weights[k] -= lr * m_hat / (np.sqrt(v_hat) + 1e-8)
 
+        tool_rows = np.where(y_tool >= 0)[0]
         final_c = self._forward(X)
         role_acc = float((final_c["probs_role"].argmax(axis=-1) == y_role).mean())
         tool_acc = (
@@ -521,6 +543,40 @@ class NeuralEngine:
             if len(tool_rows)
             else role_acc
         )
+
+        val_c = self._forward(X[va_idx])
+        y_role_va = y_role[va_idx]
+        y_tool_va = y_tool[va_idx]
+        t_rows_va = np.where(y_tool_va >= 0)[0]
+        val_role_acc = float((val_c["probs_role"].argmax(axis=-1) == y_role_va).mean())
+        val_tool_acc = (
+            float((val_c["probs_tool"][t_rows_va].argmax(axis=-1) == y_tool_va[t_rows_va]).mean())
+            if len(t_rows_va)
+            else val_role_acc
+        )
+
+        # Post-hoc temperature scaling on held-out validation logits
+        cands = (0.6, 0.75, 0.9, 1.0, 1.15, 1.35, 1.6, 2.0, 2.5)
+        temp_role = 1.0
+        best_r_nll = float("inf")
+        for cand in cands:
+            pr = _softmax(val_c["logits_role"] / cand)
+            nll = -float(np.log(np.clip(pr[np.arange(len(y_role_va)), y_role_va], 1e-8, 1.0)).mean())
+            if nll < best_r_nll:
+                best_r_nll = nll
+                temp_role = cand
+
+        temp_tool = 1.0
+        if len(t_rows_va) >= 2:
+            best_t_nll = float("inf")
+            t_logits_va = val_c["logits_tool"][t_rows_va]
+            t_targets_va = y_tool_va[t_rows_va]
+            for cand in cands:
+                pt = _softmax(t_logits_va / cand)
+                nll = -float(np.log(np.clip(pt[np.arange(len(t_targets_va)), t_targets_va], 1e-8, 1.0)).mean())
+                if nll < best_t_nll:
+                    best_t_nll = nll
+                    temp_tool = cand
 
         self.meta.update(
             {
@@ -531,6 +587,10 @@ class NeuralEngine:
                 "grad_norm": round(grad_norm, 4),
                 "tool_accuracy": round(tool_acc, 4),
                 "role_accuracy": round(role_acc, 4),
+                "val_tool_accuracy": round(val_tool_acc, 4),
+                "val_role_accuracy": round(val_role_acc, 4),
+                "temp_tool": round(temp_tool, 2),
+                "temp_role": round(temp_role, 2),
                 "samples_count": int(B),
             }
         )
@@ -623,23 +683,49 @@ class NeuralEngine:
 
         self._save()
 
+    def online_role_step(
+        self, text: str, role_name: str, reward: float = 1.0, lr: float = 0.025
+    ) -> bool:
+        """Apply a fast single-step online gradient update to the role routing head."""
+        from .local_mind import SPECIALIST_ROLES
+
+        if role_name not in SPECIALIST_ROLES or "W_role" not in self.weights:
+            return False
+        self._detach_for_write()
+        r_idx = SPECIALIST_ROLES.index(role_name)
+        X = self.encode_features(text).reshape(1, -1)
+        c = self._forward(X)
+        y_oh = np.zeros_like(c["probs_role"])
+        y_oh[0, r_idx] = 1.0
+        dlogits_r = (c["probs_role"] - y_oh) * float(reward)
+        dW_role = c["h2"].T @ dlogits_r
+        db_role = dlogits_r.sum(axis=0)
+        gnorm = math.sqrt(float(np.sum(dW_role * dW_role) + np.sum(db_role * db_role)))
+        clip = min(1.0, 2.0 / max(1e-8, gnorm))
+        self.weights["W_role"] -= lr * dW_role * clip
+        self.weights["b_role"] -= lr * db_role * clip
+        self._save()
+        return True
+
     def predict_tool_probs(self, text: str, sys_state: dict[str, Any] | None = None) -> dict[str, float]:
         classes = list(self.meta.get("tool_classes") or [])
         if not classes or "W_tool" not in self.weights:
             return {}
         X = self.encode_features(text, sys_state=sys_state).reshape(1, -1)
-        probs = self._forward(X)["probs_tool"][0]
+        temp = max(0.25, float(self.meta.get("temp_tool", 1.0) or 1.0))
+        probs = _softmax(self._forward(X)["logits_tool"] / temp)[0]
         return {cls_name: round(float(probs[i]), 4) for i, cls_name in enumerate(classes)}
 
     def predict_role_probs(self, text: str, sys_state: dict[str, Any] | None = None) -> dict[str, float]:
         from .local_mind import SPECIALIST_ROLES
 
         X = self.encode_features(text, sys_state=sys_state).reshape(1, -1)
-        probs = self._forward(X)["probs_role"][0]
+        temp = max(0.25, float(self.meta.get("temp_role", 1.0) or 1.0))
+        probs = _softmax(self._forward(X)["logits_role"] / temp)[0]
         return {role: round(float(probs[i]), 4) for i, role in enumerate(SPECIALIST_ROLES)}
 
     def predict_with_uncertainty(
-        self, text: str, sys_state: dict[str, Any] | None = None, temperature: float = 1.15
+        self, text: str, sys_state: dict[str, Any] | None = None, temperature: float | None = None
     ) -> dict[str, Any]:
         """Compute temperature-scaled tool/role predictions with Shannon entropy and margin gating."""
         from .local_mind import SPECIALIST_ROLES
@@ -647,10 +733,19 @@ class NeuralEngine:
         classes = list(self.meta.get("tool_classes") or [])
         X = self.encode_features(text, sys_state=sys_state).reshape(1, -1)
         c = self._forward(X)
-        temp = max(0.25, float(temperature))
+        t_temp = (
+            max(0.25, float(temperature))
+            if temperature is not None
+            else max(0.25, float(self.meta.get("temp_tool", 1.15) or 1.15))
+        )
+        r_temp = (
+            max(0.25, float(temperature))
+            if temperature is not None
+            else max(0.25, float(self.meta.get("temp_role", 1.15) or 1.15))
+        )
 
-        t_probs = _softmax(c["logits_tool"] / temp)[0]
-        r_probs = _softmax(c["logits_role"] / temp)[0]
+        t_probs = _softmax(c["logits_tool"] / t_temp)[0]
+        r_probs = _softmax(c["logits_role"] / r_temp)[0]
         t_sorted = np.sort(t_probs)[::-1]
         p1 = float(t_sorted[0]) if len(t_sorted) >= 1 else 0.0
         p2 = float(t_sorted[1]) if len(t_sorted) >= 2 else 0.0
@@ -1301,6 +1396,10 @@ class NeuralEngine:
             "grad_norm": self.meta.get("grad_norm"),
             "tool_accuracy": self.meta.get("tool_accuracy"),
             "role_accuracy": self.meta.get("role_accuracy"),
+            "val_tool_accuracy": self.meta.get("val_tool_accuracy"),
+            "val_role_accuracy": self.meta.get("val_role_accuracy"),
+            "temp_tool": self.meta.get("temp_tool", 1.0),
+            "temp_role": self.meta.get("temp_role", 1.0),
             "assoc_nodes": len(self.meta.get("assoc_nodes") or []),
             "synapses": synapse_edges,
             "world_forecast": self.predict_world_state(),

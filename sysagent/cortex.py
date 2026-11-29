@@ -68,6 +68,21 @@ class NeuralBrainCortex:
         pred_role = str(wf.get("predicted_role") or "")
         bottleneck = float(wf.get("bottleneck_prob", 0.0) or 0.0)
 
+        low_battery = False
+        try:
+            bat = psutil.sensors_battery()
+            low_battery = bool(bat is not None and not bat.power_plugged and float(bat.percent) < 30.0)
+        except Exception:
+            low_battery = False
+
+        hot_thermal = False
+        try:
+            health = self.watcher.get_health_snapshot()
+            temp_c = health.get("max_temp_c") if isinstance(health, dict) else None
+            hot_thermal = bool(temp_c is not None and float(temp_c) >= 80.0)
+        except Exception:
+            hot_thermal = False
+
         if ctx == "media_meeting":
             mode = "meeting_media"
             reason = "active media/meeting context"
@@ -81,10 +96,22 @@ class NeuralBrainCortex:
             mode = "normal"
             reason = f"standard workload (cpu={cpu:.1f}%)"
 
+        if low_battery:
+            reason += " [low battery]"
+        if hot_thermal:
+            reason += " [high thermal]"
+
         state = {
             "mode": mode,
             "suppress_low_priority": mode in {"deep_focus", "meeting_media"},
-            "allow_heavy_background": mode == "idle_maintenance" and bottleneck < 0.5,
+            "allow_heavy_background": (
+                mode == "idle_maintenance"
+                and bottleneck < 0.5
+                and not low_battery
+                and not hot_thermal
+            ),
+            "low_battery": low_battery,
+            "hot_thermal": hot_thermal,
             "reason": reason,
             "updated_at": datetime.now().isoformat(timespec="seconds"),
         }
@@ -100,13 +127,36 @@ class NeuralBrainCortex:
         return self.evaluate_flow_state()
 
     def _apply_safe_heal(self) -> dict[str, Any]:
-        """Run non-destructive preventative relief (unload warm GGUF + SQLite WAL checkpoint)."""
+        """Run non-destructive preventative relief (unload warm GGUF, reap idle ACP, trim heap, WAL checkpoint)."""
+        import ctypes
+        import gc
+        import sys
+
         from .local_inference import _release_all_warm_models
 
         unloaded = _release_all_warm_models()
+        reaped_acp = 0
+        try:
+            from .agy_acp import reap_idle_acp_transports
+
+            reaped_acp = reap_idle_acp_transports()
+        except Exception:
+            reaped_acp = 0
+
+        gc.collect()
+        trimmed_heap = False
+        if sys.platform.startswith("linux"):
+            try:
+                ctypes.CDLL("libc.so.6").malloc_trim(0)
+                trimmed_heap = True
+            except Exception:
+                trimmed_heap = False
+
         pruned = self.storage.prune_and_checkpoint(stale_days=30)
         self.storage.add_brain_thought(
-            "act", 90, f"Predictive Self-Healer applied: unloaded_gguf={unloaded}, pruned_wal={pruned}"
+            "act",
+            90,
+            f"Predictive Self-Healer applied: unloaded_gguf={unloaded}, reaped_acp={reaped_acp}, trimmed_heap={trimmed_heap}, pruned_wal={pruned}",
         )
         try:
             from .neural import NeuralEngine
@@ -114,7 +164,12 @@ class NeuralBrainCortex:
             NeuralEngine(self.storage).online_step("predictive self heal ram cpu", "system_status", reward=1.0)
         except Exception:
             pass
-        return {"unloaded_gguf": unloaded, "pruned_thoughts": pruned}
+        return {
+            "unloaded_gguf": unloaded,
+            "reaped_acp": reaped_acp,
+            "trimmed_heap": trimmed_heap,
+            "pruned_thoughts": pruned,
+        }
 
     def evaluate_predictive_healer(
         self,

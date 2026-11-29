@@ -192,6 +192,64 @@ class DesktopAndEventBusTests(unittest.TestCase):
         self.assertEqual(tool_p["temperature"], 0.15)
         self.assertNotIn("chat_template_kwargs", tool_p)
 
+    def test_neural_validation_calibration_online_role_and_cortex_battery_heal(self) -> None:
+        from types import SimpleNamespace
+
+        from sysagent.cortex import NeuralBrainCortex
+        from sysagent.neural import NeuralEngine
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            st = Storage(root / "nc.db")
+            try:
+                eng = NeuralEngine(
+                    st,
+                    npz_file=root / "nn.npz",
+                    meta_file=root / "nn.json",
+                )
+                samples = [
+                    {"user": f"check cpu and ram metrics #{i}", "role": "general", "tool_calls": [{"name": "system_status", "arguments": {}}]}
+                    for i in range(6)
+                ] + [
+                    {"user": f"edit python function bug #{i}", "role": "coding", "tool_calls": [{"name": "edit_file", "arguments": {"path": "a.py"}}]}
+                    for i in range(6)
+                ] + [
+                    {"user": f"analyze root cause trace #{i}", "role": "reasoning", "tool_calls": [{"name": "read_journal_logs", "arguments": {}}]}
+                    for i in range(5)
+                ] + [
+                    {"user": f"hello how are you doing #{i}", "role": "chat", "tool_calls": []}
+                    for i in range(5)
+                ]
+                status = eng.train(samples=samples, epochs=12)
+                self.assertIn("val_role_accuracy", status)
+                self.assertIn("temp_tool", status)
+                self.assertIn("temp_role", status)
+                self.assertGreater(float(status["temp_role"]), 0.0)
+
+                before_r = eng.predict_role_probs("unique diagnostic query xyz")["reasoning"]
+                self.assertTrue(eng.online_role_step("unique diagnostic query xyz", "reasoning", reward=1.0, lr=0.05))
+                after_r = eng.predict_role_probs("unique diagnostic query xyz")["reasoning"]
+                self.assertGreaterEqual(after_r, before_r)
+
+                fake_watcher = SimpleNamespace(
+                    current_context="normal",
+                    get_health_snapshot=lambda: {"cpu_percent": 5.0, "ram_percent": 30.0, "max_temp_c": 45.0},
+                )
+                cortex = NeuralBrainCortex(fake_watcher, st)
+                with (
+                    patch("sysagent.cortex.psutil.cpu_percent", return_value=5.0),
+                    patch("sysagent.cortex.psutil.sensors_battery", return_value=SimpleNamespace(percent=18.0, power_plugged=False)),
+                ):
+                    flow = cortex.evaluate_flow_state()
+                self.assertTrue(flow["low_battery"])
+                self.assertFalse(flow["allow_heavy_background"])
+
+                heal = cortex._apply_safe_heal()
+                self.assertIn("reaped_acp", heal)
+                self.assertIn("trimmed_heap", heal)
+            finally:
+                st.close()
+
 
 if __name__ == "__main__":
     unittest.main()
