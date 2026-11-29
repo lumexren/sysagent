@@ -18,6 +18,7 @@ from collections.abc import Awaitable, Callable
 import psutil
 
 from .config import DATA_DIR, Settings
+from .event_bus import DbusEventWatcher, InotifyDirWatcher, RealtimeEvent
 from .i18n import t
 from .storage import Storage
 
@@ -67,6 +68,10 @@ class SystemWatcher:
         self._running = False
         self._task: asyncio.Task[None] | None = None
         self._loop_ref: asyncio.AbstractEventLoop | None = None
+        self._inotify: InotifyDirWatcher | None = None
+        self._dbus: DbusEventWatcher | None = None
+        self._realtime_events_count: int = 0
+        self._realtime_debounce: dict[int, float] = {}
         from .notification import NotificationCenter
 
         self.notifier = NotificationCenter(settings, storage)
@@ -235,9 +240,20 @@ class SystemWatcher:
         self._init_dir_snapshots()
         self.add_event("info", "info", "SysAgent background listener started.")
         self._task = asyncio.create_task(self._loop())
+        if self._loop_ref is not None and os.environ.get("SYSAGENT_TESTING") != "1":
+            self._inotify = InotifyDirWatcher()
+            self._inotify.start(self._loop_ref, list(self.settings.watch_dirs), self.handle_realtime_event)
+            self._dbus = DbusEventWatcher()
+            self._dbus.start(self._loop_ref, self.handle_realtime_event)
 
     async def stop(self) -> None:
         self._running = False
+        if self._inotify is not None:
+            self._inotify.stop()
+            self._inotify = None
+        if self._dbus is not None:
+            await self._dbus.stop()
+            self._dbus = None
         if self._task:
             self._task.cancel()
             try:
@@ -766,6 +782,62 @@ class SystemWatcher:
                     self.storage.record_activity("context", new_ctx)
         except Exception:
             pass
+
+    def get_event_bus_status(self) -> dict[str, Any]:
+        """Return live status of the zero-polling inotify & D-Bus event watchers."""
+        return {
+            "inotify_active": bool(self._inotify and self._inotify.active),
+            "dbus_active": bool(self._dbus and self._dbus.active),
+            "watched_dirs": self._inotify.watched_dirs if self._inotify else [],
+            "realtime_events_count": self._realtime_events_count,
+        }
+
+    async def handle_realtime_event(self, ev: RealtimeEvent) -> int:
+        """Dispatch an immediate `inotify` or `dbus` event to matching automations with debounce."""
+        self._realtime_events_count += 1
+        self.add_event("info", "info", f"[{ev.source}] {ev.event_type}: {ev.detail}")
+        if not self.storage or not self.automation_callback:
+            return 0
+        automations = self.storage.list_automations(enabled_only=True)
+        if not automations:
+            return 0
+
+        now_mono = time.monotonic()
+        triggered = 0
+        for auto in automations:
+            ttype = str(auto.get("trigger_type") or "")
+            tval = str(auto.get("trigger_value") or "").strip()
+            aid = int(auto["id"])
+
+            if ttype in {"file_created", "file_modified"}:
+                if ev.event_type != ttype or ev.path is None:
+                    continue
+                if not (fnmatch.fnmatch(ev.path.name, tval) or fnmatch.fnmatch(str(ev.path), tval)):
+                    continue
+                trigger_context = f"Realtime {ev.event_type}: {ev.path}"
+            elif ttype == "dbus_event":
+                if ev.event_type != "dbus_event":
+                    continue
+                low_det = ev.detail.lower()
+                low_pat = tval.lower()
+                if low_pat and low_pat not in low_det and not fnmatch.fnmatch(low_det, low_pat):
+                    continue
+                trigger_context = f"Realtime D-Bus signal: {ev.detail}"
+            else:
+                continue
+
+            last_mono = self._realtime_debounce.get(aid, 0.0)
+            if (now_mono - last_mono) < 30.0:
+                continue
+            self._realtime_debounce[aid] = now_mono
+            self.storage.mark_automation_ran(aid)
+            self.add_event("info", "info", f"Running realtime automation '{auto['name']}': {trigger_context}")
+            try:
+                await self.automation_callback(auto, trigger_context)
+                triggered += 1
+            except Exception as exc:
+                self.add_event("info", "warning", f"Realtime automation '{auto['name']}' failed: {exc}")
+        return triggered
 
     async def _check_automations(self, added_files: list[Path]) -> None:
         if not self.storage or not self.automation_callback:

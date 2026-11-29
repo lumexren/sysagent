@@ -6,7 +6,6 @@ import asyncio
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import uuid
@@ -216,34 +215,41 @@ def _cmd_name(base_url: str, new_name: str, locale: str | None = None) -> None:
         print(t("cli_name_saved", loc, path=env_path, name=clean))
 
 
-async def _quick_launcher(base_url: str, locale: str | None = None) -> None:
-    """Native KDE/GTK quick input launcher for global shortcut binding."""
+async def _quick_launcher(
+    base_url: str,
+    locale: str | None = None,
+    *,
+    include_context: bool = True,
+    direct_prompt: str | None = None,
+) -> None:
+    """Context-aware desktop quick input launcher for global shortcut binding."""
+    from .desktop_context import (
+        capture_desktop_context,
+        format_context_prompt,
+        get_clipboard_text,
+        pick_launcher_ui,
+        prompt_launcher_ui,
+    )
+
     settings = get_settings()
     loc = locale or settings.locale
     title = t("quick_title", loc, name=settings.agent_name)
     prompt_lbl = t("quick_prompt", loc)
-    prompt: str | None = None
-    ui_tool = "kdialog" if shutil.which("kdialog") else ("zenity" if shutil.which("zenity") else None)
-    if ui_tool == "kdialog":
-        proc = await asyncio.to_thread(
-            subprocess.run,
-            ["kdialog", "--title", title, "--inputbox", prompt_lbl],
-            capture_output=True,
-            text=True,
-        )
-        if proc.returncode == 0:
-            prompt = proc.stdout.strip()
-    elif ui_tool == "zenity":
-        proc = await asyncio.to_thread(
-            subprocess.run,
-            ["zenity", "--entry", f"--title={title}", f"--text={prompt_lbl}"],
-            capture_output=True,
-            text=True,
-        )
-        if proc.returncode == 0:
-            prompt = proc.stdout.strip()
+
+    ctx = await asyncio.to_thread(capture_desktop_context, include_context, include_context)
+    ui_tool = pick_launcher_ui()
+
+    if direct_prompt is not None and direct_prompt.strip():
+        prompt: str | None = direct_prompt.strip()
     else:
-        prompt = input("Quick > ").strip()
+        hints: list[str] = []
+        if ctx.get("active_window"):
+            hints.append(ctx["active_window"][:36])
+        if ctx.get("selection"):
+            hints.append(f"{len(ctx['selection'])} chars selected")
+        prompt = await asyncio.to_thread(
+            prompt_launcher_ui, ui_tool, title, prompt_lbl, " | ".join(hints)
+        )
 
     if not prompt:
         return
@@ -251,13 +257,11 @@ async def _quick_launcher(base_url: str, locale: str | None = None) -> None:
     if prompt.strip() == "!fix":
         await _cmd_fix_async(base_url, locale)
         return
-    if prompt.strip() == "!clip":
-        for ccmd in (["wl-paste", "--no-newline"], ["xclip", "-o", "-selection", "clipboard"]):
-            if shutil.which(ccmd[0]):
-                cp = await asyncio.to_thread(subprocess.run, ccmd, capture_output=True, text=True, timeout=3)
-                if cp.returncode == 0 and cp.stdout.strip():
-                    prompt = f"Analyze or fix this clipboard content:\n{cp.stdout.strip()[:2000]}"
-                    break
+
+    clip = ""
+    if prompt.strip().lower() in {"!clip", "!explain", "!translate", "!fix-sel"} and not ctx.get("selection"):
+        clip = await asyncio.to_thread(get_clipboard_text)
+    prompt = format_context_prompt(prompt, ctx, clipboard_text=clip)
 
     ws_url = _ws_url(base_url, f"quick-{uuid.uuid4().hex[:6]}")
     reply_text = ""

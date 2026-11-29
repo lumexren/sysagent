@@ -1070,7 +1070,18 @@ def main() -> None:
     ev_parser.add_argument("-n", "--limit", type=int, default=20)
     name_parser = sub.add_parser("name", help="Set or update the assistant's name")
     name_parser.add_argument("new_name", nargs="+", help="New name (e.g. Jarvis)")
-    sub.add_parser("quick", help="Open desktop quick command launcher")
+    quick_parser = sub.add_parser("quick", help="Open context-aware desktop quick command launcher")
+    quick_parser.add_argument(
+        "--no-context",
+        action="store_true",
+        help="Do not attach active window title or selected text",
+    )
+    quick_parser.add_argument(
+        "--prompt",
+        type=str,
+        default=None,
+        help="Run a direct quick prompt or shorthand (!explain, !translate, !fix-sel, !clip) without opening a dialog",
+    )
     fix_parser = sub.add_parser("fix", help="Analyze the last failed terminal command and suggest a fix")
     fix_parser.add_argument("--no-cache", action="store_true", help="Skip cached fix lessons and query the model")
     fix_parser.add_argument("fix_command", nargs="*", help="Optional command text when no hook error was recorded")
@@ -1168,7 +1179,14 @@ def main() -> None:
         elif args.subcommand == "name":
             _cmd_name(settings.base_url, " ".join(args.new_name), locale_override)
         elif args.subcommand == "quick":
-            asyncio.run(_quick_launcher(settings.base_url, locale_override))
+            asyncio.run(
+                _quick_launcher(
+                    settings.base_url,
+                    locale_override,
+                    include_context=not getattr(args, "no_context", False),
+                    direct_prompt=getattr(args, "prompt", None),
+                )
+            )
         elif args.subcommand == "fix":
             fc = " ".join(args.fix_command).strip() if args.fix_command else None
             _cmd_fix(settings.base_url, locale_override, extra_cmd=fc, no_cache=bool(args.no_cache))

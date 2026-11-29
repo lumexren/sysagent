@@ -1,0 +1,122 @@
+"""Tests for context-aware desktop launcher and Linux inotify/D-Bus event bus."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from sysagent.config import Settings
+from sysagent.desktop_context import format_context_prompt, pick_launcher_ui
+from sysagent.event_bus import InotifyDirWatcher, RealtimeEvent, parse_dbus_signal_header
+from sysagent.storage import Storage
+from sysagent.watcher import SystemWatcher
+
+
+class DesktopAndEventBusTests(unittest.TestCase):
+    """Verify desktop context prompt formatting, real inotify events, and D-Bus automation dispatch."""
+
+    def test_desktop_context_prompt_formatting_and_launcher_override(self) -> None:
+        ctx = {"active_window": "Alacritty", "selection": "Segmentation fault (core dumped)"}
+        full = format_context_prompt("ne hatası bu?", ctx)
+        self.assertIn("[Active Window: Alacritty]", full)
+        self.assertIn("[Selected Text]\nSegmentation fault (core dumped)", full)
+        self.assertIn("ne hatası bu?", full)
+
+        exp = format_context_prompt("!explain", ctx)
+        self.assertIn("[Active Window: Alacritty]", exp)
+        self.assertIn("Explain clearly", exp)
+        self.assertIn("Segmentation fault", exp)
+
+        tr = format_context_prompt("!translate", {"selection": "Disk full"}, clipboard_text="")
+        self.assertIn("Translate", tr)
+        self.assertIn("Disk full", tr)
+
+        fix_clip = format_context_prompt("!fix-sel", {}, clipboard_text="ModuleNotFoundError: foo")
+        self.assertIn("Diagnose and fix", fix_clip)
+        self.assertIn("ModuleNotFoundError: foo", fix_clip)
+
+        with patch.dict(os.environ, {"SYSAGENT_LAUNCHER": "stdin"}):
+            self.assertIsNone(pick_launcher_ui())
+
+    def test_real_linux_inotify_and_dbus_automation_dispatch(self) -> None:
+        sig = parse_dbus_signal_header(
+            "signal time=1700000000.123 sender=:1.12 -> destination=(null destination) "
+            "serial=42 path=/org/freedesktop/NetworkManager; "
+            "interface=org.freedesktop.NetworkManager; member=StateChanged"
+        )
+        self.assertIsNotNone(sig)
+        assert sig is not None
+        self.assertEqual(sig["interface"], "org.freedesktop.NetworkManager")
+        self.assertEqual(sig["member"], "StateChanged")
+        self.assertIsNone(parse_dbus_signal_header("method call sender=:1.1"))
+
+        if not sys.platform.startswith("linux"):
+            return
+
+        async def _run() -> None:
+            loop = asyncio.get_running_loop()
+            with tempfile.TemporaryDirectory() as td:
+                watch_dir = Path(td) / "watch"
+                watch_dir.mkdir(parents=True, exist_ok=True)
+                st = Storage(Path(td) / "ev.db")
+                triggered: list[tuple[str, str]] = []
+
+                async def _cb(auto: dict, ctx: str) -> None:
+                    triggered.append((str(auto["name"]), ctx))
+
+                try:
+                    st.create_automation("OnLogCreate", "file_created", "*.log", "Inspect log")
+                    st.create_automation("OnNetChange", "dbus_event", "*NetworkManager.StateChanged*", "Check net")
+
+                    watcher = SystemWatcher(
+                        Settings(watch_dirs=[str(watch_dir)]),
+                        storage=st,
+                        automation_callback=_cb,
+                    )
+
+                    # Real inotify test
+                    ino = InotifyDirWatcher()
+                    seen_ino: list[RealtimeEvent] = []
+                    got_ev = asyncio.Event()
+
+                    async def _on_ino(ev: RealtimeEvent) -> None:
+                        seen_ino.append(ev)
+                        await watcher.handle_realtime_event(ev)
+                        got_ev.set()
+
+                    started = ino.start(loop, [str(watch_dir)], _on_ino)
+                    self.assertTrue(started)
+                    try:
+                        (watch_dir / "app.log").write_text("boom\n", encoding="utf-8")
+                        await asyncio.wait_for(got_ev.wait(), timeout=2.0)
+                    finally:
+                        ino.stop()
+
+                    self.assertTrue(any(e.source == "inotify" and e.path and e.path.name == "app.log" for e in seen_ino))
+                    self.assertTrue(any(name == "OnLogCreate" for name, _ in triggered))
+
+                    # D-Bus realtime dispatch + debounce test
+                    dbus_ev = RealtimeEvent(
+                        source="dbus",
+                        event_type="dbus_event",
+                        detail="org.freedesktop.NetworkManager.StateChanged (/org/freedesktop/NetworkManager)",
+                        meta=sig,
+                    )
+                    n1 = await watcher.handle_realtime_event(dbus_ev)
+                    n2 = await watcher.handle_realtime_event(dbus_ev)
+                    self.assertEqual(n1, 1)
+                    self.assertEqual(n2, 0)  # debounced within 30s
+                    self.assertTrue(any(name == "OnNetChange" for name, _ in triggered))
+                finally:
+                    st.close()
+
+        asyncio.run(_run())
+
+
+if __name__ == "__main__":
+    unittest.main()
