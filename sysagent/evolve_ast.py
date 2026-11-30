@@ -323,13 +323,15 @@ def build_codebase_call_graph(
                         called.add(arg.attr)
         return called
 
+    parsed_modules: list[tuple[str, ast.Module]] = []
     for pyf in sorted(pdir.glob("*.py")):
         try:
             src = pyf.read_text(encoding="utf-8", errors="replace")
             tree = ast.parse(src)
-        except Exception:
+        except (OSError, SyntaxError, ValueError):
             continue
         mod_name = pyf.name
+        parsed_modules.append((mod_name, tree))
         for node in tree.body:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 definitions[node.name].append(
@@ -364,13 +366,7 @@ def build_codebase_call_graph(
 
     known_symbols = set(definitions.keys())
 
-    for pyf in sorted(pdir.glob("*.py")):
-        try:
-            src = pyf.read_text(encoding="utf-8", errors="replace")
-            tree = ast.parse(src)
-        except Exception:
-            continue
-        mod_name = pyf.name
+    for mod_name, tree in parsed_modules:
         for node in tree.body:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 caller_id = f"{mod_name}:{node.name}"
