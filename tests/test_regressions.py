@@ -223,11 +223,18 @@ class TestAgentEvolveServerRegressions(unittest.TestCase):
     def test_local_mind_cold_start_predicts_system_status(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
-            orig_ds, orig_m, orig_w, orig_l = lm.DATASET_DIR, lm.MODELS_DIR, lm.WEIGHTS_FILE, lm.LORA_TRAIN_FILE
+            orig_ds, orig_m, orig_w, orig_df, orig_l = (
+                lm.DATASET_DIR,
+                lm.MODELS_DIR,
+                lm.WEIGHTS_FILE,
+                lm.DISTILLED_FILE,
+                lm.LORA_TRAIN_FILE,
+            )
             try:
                 lm.DATASET_DIR = tmp_path / "dataset"
                 lm.MODELS_DIR = tmp_path / "models"
                 lm.WEIGHTS_FILE = lm.MODELS_DIR / "local_mind_weights.json"
+                lm.DISTILLED_FILE = lm.DATASET_DIR / "distilled_turns.jsonl"
                 lm.LORA_TRAIN_FILE = lm.DATASET_DIR / "lora_chatml.txt"
                 mind = lm.LocalMind()
                 self.assertIsInstance(mind.weights, dict)
@@ -236,7 +243,13 @@ class TestAgentEvolveServerRegressions(unittest.TestCase):
                 self.assertEqual(tool, "system_status")
                 self.assertGreater(score, 0)
             finally:
-                lm.DATASET_DIR, lm.MODELS_DIR, lm.WEIGHTS_FILE, lm.LORA_TRAIN_FILE = orig_ds, orig_m, orig_w, orig_l
+                lm.DATASET_DIR, lm.MODELS_DIR, lm.WEIGHTS_FILE, lm.DISTILLED_FILE, lm.LORA_TRAIN_FILE = (
+                    orig_ds,
+                    orig_m,
+                    orig_w,
+                    orig_df,
+                    orig_l,
+                )
 
     def test_brain_think_once_uses_nonblocking_dialog_and_ns_timestamp(self):
         src = inspect.getsource(brain.CognitiveBrain.think_once)

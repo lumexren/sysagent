@@ -317,10 +317,22 @@ class CognitiveLoopTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             db = Storage(root / "features.db")
+            orig_ds, orig_m, orig_w, orig_df, orig_l = (
+                lm.DATASET_DIR,
+                lm.MODELS_DIR,
+                lm.WEIGHTS_FILE,
+                lm.DISTILLED_FILE,
+                lm.LORA_TRAIN_FILE,
+            )
             orig_storage = srv.storage
             orig_brain_storage = srv.brain.storage
             orig_cortex_storage = srv.brain.cortex.storage
             try:
+                lm.DATASET_DIR = root / "dataset"
+                lm.MODELS_DIR = root / "models"
+                lm.WEIGHTS_FILE = lm.MODELS_DIR / "local_mind_weights.json"
+                lm.DISTILLED_FILE = lm.DATASET_DIR / "distilled_turns.jsonl"
+                lm.LORA_TRAIN_FILE = lm.DATASET_DIR / "lora_chatml.txt"
                 srv.storage = db
                 srv.brain.storage = db
                 srv.brain.cortex.storage = db
@@ -382,6 +394,13 @@ class CognitiveLoopTests(unittest.TestCase):
                 r_pdel = client.delete("/api/policies/allow_git")
                 self.assertTrue(r_pdel.json()["deleted"])
             finally:
+                lm.DATASET_DIR, lm.MODELS_DIR, lm.WEIGHTS_FILE, lm.DISTILLED_FILE, lm.LORA_TRAIN_FILE = (
+                    orig_ds,
+                    orig_m,
+                    orig_w,
+                    orig_df,
+                    orig_l,
+                )
                 srv.storage = orig_storage
                 srv.brain.storage = orig_brain_storage
                 srv.brain.cortex.storage = orig_cortex_storage
