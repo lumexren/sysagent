@@ -313,6 +313,80 @@ class CognitiveLoopTests(unittest.TestCase):
                 srv.brain.cortex.storage = orig_cortex_storage
                 db.close()
 
+    def test_hybrid_search_vision_screen_macros_and_policies_routes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db = Storage(root / "features.db")
+            orig_storage = srv.storage
+            orig_brain_storage = srv.brain.storage
+            orig_cortex_storage = srv.brain.cortex.storage
+            try:
+                srv.storage = db
+                srv.brain.storage = db
+                srv.brain.cortex.storage = db
+
+                db.set_memory("audio_fix", "pipewire buffer underrun crackle fix quantum=1024")
+                db.set_memory("unrelated", "docker compose network bridge")
+                mind = lm.LocalMind(storage=db)
+
+                def _fake_embed(txt: str):
+                    low = txt.lower()
+                    if "ses" in low or "pipewire" in low or "cızırtı" in low:
+                        return [1.0, 0.0, 0.0]
+                    return [0.0, 1.0, 0.0]
+
+                with patch.object(mind, "embed_text", side_effect=_fake_embed):
+                    hits = mind.hybrid_search_knowledge("ses cızırtısı", limit=5)
+                self.assertTrue(any(h.get("id") == "audio_fix" for h in hits))
+                top_hit = next(h for h in hits if h.get("id") == "audio_fix")
+                self.assertGreaterEqual(top_hit["semantic_score"], 0.99)
+
+                # Test analyze_screen with fake image + mocked multimodal GGUF
+                shot = root / "shot.png"
+                shot.write_bytes(b"\x89PNG\r\n\x1a\n")
+                client = TestClient(srv.create_app())
+                with patch.object(lm.LocalMind, "run_gguf_inference", return_value="Terminal shows exit code 1."):
+                    r_sc = client.post(
+                        "/api/screen/analyze",
+                        json={"question": "What error is shown?", "image_path": str(shot)},
+                    )
+                self.assertEqual(r_sc.status_code, 200)
+                self.assertEqual(r_sc.json()["status"], "ok")
+                self.assertIn("exit code 1", r_sc.json()["analysis"])
+
+                # Test habit synthesis + macros CRUD routes
+                for _ in range(3):
+                    db.record_activity("chat", "check system status and disk")
+                r_syn = client.post("/api/macros/synthesize")
+                self.assertEqual(r_syn.status_code, 200)
+                self.assertGreaterEqual(r_syn.json()["count"], 1)
+
+                r_add = client.post(
+                    "/api/macros",
+                    json={"name": "dev-start", "steps": ["check git status", "run pytest"]},
+                )
+                self.assertEqual(r_add.status_code, 200)
+                r_list = client.get("/api/macros")
+                self.assertTrue(any(m["name"] == "dev-start" for m in r_list.json()["macros"]))
+                r_del = client.delete("/api/macros/dev-start")
+                self.assertTrue(r_del.json()["deleted"])
+
+                # Test policy routes
+                r_padd = client.post(
+                    "/api/policies",
+                    json={"id": "allow_git", "action": "allow", "command_prefix": "git", "path_prefix": "~/Projects"},
+                )
+                self.assertEqual(r_padd.status_code, 200)
+                r_plist = client.get("/api/policies")
+                self.assertTrue(any(p["id"] == "allow_git" for p in r_plist.json()["policies"]))
+                r_pdel = client.delete("/api/policies/allow_git")
+                self.assertTrue(r_pdel.json()["deleted"])
+            finally:
+                srv.storage = orig_storage
+                srv.brain.storage = orig_brain_storage
+                srv.brain.cortex.storage = orig_cortex_storage
+                db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

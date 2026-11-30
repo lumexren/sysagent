@@ -13,9 +13,12 @@ import psutil
 
 from sysagent.evolve_safety import PROTECTED_CORE_MODULES, analyze_module_impact, check_blast_radius
 from sysagent.safety import (
+    add_safety_policy,
     assess_tool_call,
     compute_dry_run_preview,
+    delete_safety_policy,
     is_auto_trust_allowed,
+    list_safety_policies,
     neural_risk_note,
     record_approval_decision,
 )
@@ -198,6 +201,44 @@ class TestDryRunKillPreview(unittest.TestCase):
         self.assertEqual(impact["module"], "safety")
         self.assertIn("agent", impact["direct_dependents"])
         self.assertIn("test_safety.py", impact["affected_tests"])
+
+    def test_contextual_safety_policies_and_analyze_screen_safe(self):
+        self.assertFalse(assess_tool_call("analyze_screen", {}).requires_approval)
+        with tempfile.TemporaryDirectory() as td:
+            st = Storage(Path(td) / "pol.db")
+            try:
+                add_safety_policy(st, "allow_pytest", "allow", command_prefix="pytest", path_prefix="/tmp/proj")
+                add_safety_policy(st, "deny_etc_write", "deny", path_prefix="/etc")
+                self.assertEqual(len(list_safety_policies(st)), 2)
+
+                ok = assess_tool_call(
+                    "run_command",
+                    {"command": "pytest -q"},
+                    storage=st,
+                    cwd="/tmp/proj/app",
+                )
+                self.assertFalse(ok.requires_approval)
+                self.assertIn("allow_pytest", ok.reason)
+
+                # Risky patterns override allow policies
+                risky = assess_tool_call(
+                    "run_command",
+                    {"command": "pytest && rm -rf /"},
+                    storage=st,
+                    cwd="/tmp/proj/app",
+                )
+                self.assertTrue(risky.requires_approval)
+
+                denied = assess_tool_call(
+                    "write_file",
+                    {"path": "/etc/hosts", "content": "x"},
+                    storage=st,
+                )
+                self.assertTrue(denied.requires_approval)
+                self.assertEqual(denied.risk_level, "high")
+                self.assertTrue(delete_safety_policy(st, "allow_pytest"))
+            finally:
+                st.close()
 
 
 if __name__ == "__main__":

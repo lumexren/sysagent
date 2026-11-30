@@ -221,6 +221,7 @@ async def _quick_launcher(
     *,
     include_context: bool = True,
     direct_prompt: str | None = None,
+    include_screen: bool = False,
 ) -> None:
     """Context-aware desktop quick input launcher for global shortcut binding."""
     from .desktop_context import (
@@ -238,6 +239,33 @@ async def _quick_launcher(
 
     ctx = await asyncio.to_thread(capture_desktop_context, include_context, include_context)
     ui_tool = pick_launcher_ui()
+
+    screen_note = ""
+    if include_screen:
+        q_screen = (direct_prompt or "").strip() or "Describe what is on screen and highlight any errors or key details."
+        try:
+            resp = await asyncio.to_thread(
+                ipc_post,
+                f"{base_url}/api/screen/analyze",
+                json={"question": q_screen},
+                headers=_auth_headers(),
+                timeout=45,
+            )
+            if resp.is_success:
+                screen_note = str(resp.json().get("analysis") or "").strip()
+        except Exception:
+            screen_note = ""
+        if not screen_note:
+            from .tools import execute_tool
+
+            raw_sc = await asyncio.to_thread(execute_tool, "analyze_screen", {"question": q_screen}, None, Storage(), None)
+            try:
+                screen_note = str(json.loads(raw_sc).get("analysis") or json.loads(raw_sc).get("error") or "").strip()
+            except Exception:
+                screen_note = str(raw_sc or "").strip()
+        if not direct_prompt and screen_note:
+            print(screen_note)
+            return
 
     if direct_prompt is not None and direct_prompt.strip():
         prompt: str | None = direct_prompt.strip()
@@ -262,6 +290,8 @@ async def _quick_launcher(
     if prompt.strip().lower() in {"!clip", "!explain", "!translate", "!fix-sel"} and not ctx.get("selection"):
         clip = await asyncio.to_thread(get_clipboard_text)
     prompt = format_context_prompt(prompt, ctx, clipboard_text=clip)
+    if screen_note:
+        prompt = f"[screen_analysis]\n{screen_note[:800]}\n\n{prompt}"
 
     ws_url = _ws_url(base_url, f"quick-{uuid.uuid4().hex[:6]}")
     reply_text = ""

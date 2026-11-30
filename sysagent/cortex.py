@@ -424,6 +424,8 @@ class NeuralBrainCortex:
 
             cb_res = LocalMind(self.storage).train_on_own_codebase(force=False)
             codebase_trained = int(cb_res.get("samples", 0) or 0)
+            if os.environ.get("SYSAGENT_TESTING") != "1":
+                LocalMind(self.storage).sync_semantic_index(max_new=8)
         except Exception:
             pass
         try:
@@ -884,6 +886,116 @@ class NeuralBrainCortex:
                 except Exception:
                     pass
         return brief
+
+    def list_macros(self) -> list[dict[str, Any]]:
+        """Return saved multi-step workflow macros from persistent storage."""
+        try:
+            raw = self.storage.get_memory("_internal:macros")
+            if raw:
+                data = json.loads(raw)
+                if isinstance(data, list):
+                    return [m for m in data if isinstance(m, dict) and m.get("name")]
+        except Exception:
+            pass
+        return []
+
+    def _save_macros(self, macros: list[dict[str, Any]]) -> None:
+        self.storage.set_memory("_internal:macros", json.dumps(macros[:60], ensure_ascii=False))
+
+    def save_macro(
+        self,
+        name: str,
+        steps: list[str],
+        description: str = "",
+        source: str = "user",
+    ) -> dict[str, Any]:
+        """Create or update a named workflow macro."""
+        import re as _re
+
+        slug = _re.sub(r"[^a-z0-9_-]+", "-", str(name or "").strip().lower()).strip("-")
+        if not slug:
+            raise ValueError("Macro name cannot be empty.")
+        clean_steps = [str(s).strip() for s in steps if str(s).strip()]
+        if not clean_steps:
+            raise ValueError("Macro must contain at least one step.")
+
+        macros = self.list_macros()
+        now_iso = datetime.now().isoformat(timespec="seconds")
+        existing = next((m for m in macros if m.get("name") == slug), None)
+        if existing is not None:
+            existing["steps"] = clean_steps
+            existing["description"] = description.strip() or existing.get("description") or clean_steps[0][:100]
+            existing["updated_at"] = now_iso
+            item = existing
+        else:
+            item = {
+                "name": slug,
+                "steps": clean_steps,
+                "description": description.strip() or clean_steps[0][:100],
+                "source": source,
+                "runs": 0,
+                "created_at": now_iso,
+                "updated_at": now_iso,
+            }
+            macros.append(item)
+        self._save_macros(macros)
+        return item
+
+    def delete_macro(self, name: str) -> bool:
+        """Delete a saved workflow macro by name."""
+        target = str(name or "").strip().lower()
+        macros = self.list_macros()
+        kept = [m for m in macros if str(m.get("name") or "").lower() != target]
+        if len(kept) == len(macros):
+            return False
+        self._save_macros(kept)
+        return True
+
+    def increment_macro_run(self, name: str) -> dict[str, Any] | None:
+        """Increment run counter and timestamp for an executed macro."""
+        target = str(name or "").strip().lower()
+        macros = self.list_macros()
+        for m in macros:
+            if str(m.get("name") or "").lower() == target:
+                m["runs"] = int(m.get("runs", 0) or 0) + 1
+                m["last_run_at"] = datetime.now().isoformat(timespec="seconds")
+                self._save_macros(macros)
+                return m
+        return None
+
+    def synthesize_habit_macros(self, min_count: int = 3) -> list[dict[str, Any]]:
+        """Convert recurring user habits into reusable one-command workflow macros."""
+        import re as _re
+
+        habits = self.storage.get_recurring_habits(min_count=min_count)
+        existing_steps = {
+            " | ".join(str(s).strip().lower() for s in (m.get("steps") or []))
+            for m in self.list_macros()
+        }
+        existing_names = {str(m.get("name") or "").lower() for m in self.list_macros()}
+        created: list[dict[str, Any]] = []
+        for h in habits:
+            prompt = str(h.get("prompt") or h.get("detail") or "").strip()
+            if not prompt or prompt.lower() in existing_steps:
+                continue
+            words = _re.findall(r"[a-z0-9]+", prompt.lower())[:3]
+            base_slug = "habit-" + ("-".join(words) if words else "workflow")
+            slug = base_slug
+            idx = 2
+            while slug in existing_names:
+                slug = f"{base_slug}-{idx}"
+                idx += 1
+            hits = int(h.get("hits") or h.get("count") or min_count)
+            item = self.save_macro(
+                slug,
+                [prompt],
+                description=f"Synthesized from {hits}x recurring habit",
+                source="habit",
+            )
+            existing_names.add(slug)
+            existing_steps.add(prompt.lower())
+            created.append(item)
+        return created
 
     def tick(self) -> dict[str, Any]:
         """Run one lightweight Cortex cycle (Flow -> Predictive Healer -> Dream -> Monologue -> Habit Copilot)."""

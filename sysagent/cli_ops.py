@@ -599,3 +599,156 @@ def _cmd_cortex(
         sys.exit(1)
 
 
+def _cmd_run_macro(
+    base_url: str,
+    macro_name: str | None = None,
+    *,
+    list_only: bool = False,
+    synthesize: bool = False,
+    add_steps: list[str] | None = None,
+    delete: bool = False,
+    locale_override: str | None = None,
+) -> None:
+    loc = locale_override or get_settings().locale
+    hdrs = _auth_headers()
+    try:
+        if synthesize:
+            try:
+                resp = ipc_post(f"{base_url}/api/macros/synthesize", headers=hdrs, timeout=15)
+                resp.raise_for_status()
+                data = resp.json()
+            except Exception:
+                from .cortex import NeuralBrainCortex
+
+                with Storage() as st:
+                    created = NeuralBrainCortex(get_settings(), st).synthesize_habit_macros()
+                    data = {"status": "ok", "created": created, "count": len(created)}
+            print(json.dumps(data, indent=2, ensure_ascii=False))
+            return
+
+        if add_steps and macro_name:
+            try:
+                resp = ipc_post(
+                    f"{base_url}/api/macros",
+                    json={"name": macro_name, "steps": add_steps},
+                    headers=hdrs,
+                    timeout=10,
+                )
+                resp.raise_for_status()
+                data = resp.json()
+            except Exception:
+                from .cortex import NeuralBrainCortex
+
+                with Storage() as st:
+                    m = NeuralBrainCortex(get_settings(), st).save_macro(macro_name, add_steps)
+                    data = {"status": "ok", "macro": m}
+            print(json.dumps(data, indent=2, ensure_ascii=False))
+            return
+
+        if delete and macro_name:
+            try:
+                resp = ipc_delete(f"{base_url}/api/macros/{macro_name}", headers=hdrs, timeout=10)
+                resp.raise_for_status()
+                data = resp.json()
+            except Exception:
+                from .cortex import NeuralBrainCortex
+
+                with Storage() as st:
+                    data = {"deleted": NeuralBrainCortex(get_settings(), st).delete_macro(macro_name)}
+            print(json.dumps(data, indent=2, ensure_ascii=False))
+            return
+
+        if list_only or not macro_name:
+            try:
+                resp = ipc_get(f"{base_url}/api/macros", headers=hdrs, timeout=10)
+                resp.raise_for_status()
+                data = resp.json()
+            except Exception:
+                from .cortex import NeuralBrainCortex
+
+                with Storage() as st:
+                    data = {"macros": NeuralBrainCortex(get_settings(), st).list_macros()}
+            print(json.dumps(data, indent=2, ensure_ascii=False))
+            return
+
+        resp = ipc_post(f"{base_url}/api/macros/{macro_name}/run", headers=hdrs, timeout=120)
+        resp.raise_for_status()
+        print(json.dumps(resp.json(), indent=2, ensure_ascii=False))
+    except Exception as exc:
+        print(f"{t('error_prefix', loc)}: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+
+def _cmd_policy(
+    base_url: str,
+    policy_action: str,
+    *,
+    rule_id: str | None = None,
+    action: str = "allow",
+    command_prefix: str = "",
+    path_prefix: str = "",
+    tool_name: str = "",
+    locale_override: str | None = None,
+) -> None:
+    loc = locale_override or get_settings().locale
+    hdrs = _auth_headers()
+    try:
+        if policy_action == "add":
+            if not rule_id:
+                raise ValueError("Policy rule ID is required for `add`.")
+            try:
+                resp = ipc_post(
+                    f"{base_url}/api/policies",
+                    json={
+                        "id": rule_id,
+                        "action": action,
+                        "command_prefix": command_prefix,
+                        "path_prefix": path_prefix,
+                        "tool_name": tool_name,
+                    },
+                    headers=hdrs,
+                    timeout=10,
+                )
+                resp.raise_for_status()
+                data = resp.json()
+            except Exception:
+                from .safety import add_safety_policy
+
+                with Storage() as st:
+                    pol = add_safety_policy(
+                        st, rule_id, action, command_prefix=command_prefix, path_prefix=path_prefix, tool_name=tool_name
+                    )
+                    data = {"status": "ok", "policy": pol}
+            print(json.dumps(data, indent=2, ensure_ascii=False))
+            return
+
+        if policy_action == "delete":
+            if not rule_id:
+                raise ValueError("Policy rule ID is required for `delete`.")
+            try:
+                resp = ipc_delete(f"{base_url}/api/policies/{rule_id}", headers=hdrs, timeout=10)
+                resp.raise_for_status()
+                data = resp.json()
+            except Exception:
+                from .safety import delete_safety_policy
+
+                with Storage() as st:
+                    data = {"deleted": delete_safety_policy(st, rule_id)}
+            print(json.dumps(data, indent=2, ensure_ascii=False))
+            return
+
+        try:
+            resp = ipc_get(f"{base_url}/api/policies", headers=hdrs, timeout=10)
+            resp.raise_for_status()
+            data = resp.json()
+        except Exception:
+            from .safety import list_safety_policies
+
+            with Storage() as st:
+                data = {"policies": list_safety_policies(st)}
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+    except Exception as exc:
+        print(f"{t('error_prefix', loc)}: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+

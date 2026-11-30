@@ -794,6 +794,7 @@ class AgentManager:
                         dict(plan.get("args") or {}),
                         mode=self.settings.approval_mode,
                         plugin_safe=(self.plugins.is_safe(plan["tool"]) if self.plugins else None),
+                        storage=self.storage,
                     )
                     if not plan_assess.requires_approval:
                         raw_out = await asyncio.to_thread(
@@ -1006,6 +1007,7 @@ class AgentManager:
                     args,
                     mode=self.settings.approval_mode,
                     plugin_safe=plugin_safe,
+                    storage=self.storage,
                 )
 
                 target_parts = str(args.get("command") or args.get("path") or args.get("action") or "").split()

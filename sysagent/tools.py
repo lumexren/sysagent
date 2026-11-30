@@ -405,6 +405,51 @@ def execute_tool(
             finally:
                 Path(shot_path).unlink(missing_ok=True)
 
+        if name == "analyze_screen":
+            from .local_mind import LocalMind
+
+            question = str(arguments.get("question") or "Describe what is visible on the screen and highlight any errors or key details.").strip()
+            raw_img = str(arguments.get("image_path") or "").strip()
+            tmp_shot: Path | None = None
+            try:
+                if raw_img:
+                    img_path = Path(raw_img).expanduser()
+                    if not img_path.is_file():
+                        return json.dumps({"error": f"Image file not found: {img_path}"}, ensure_ascii=False)
+                else:
+                    shot_res = execute_tool("take_screenshot", {}, watcher, storage, plugins, auth)
+                    if isinstance(shot_res, str):
+                        return shot_res
+                    b64_data = ""
+                    if isinstance(shot_res, list):
+                        for part in shot_res:
+                            if isinstance(part, dict) and part.get("type") == "image" and part.get("data"):
+                                b64_data = str(part["data"])
+                                break
+                    if not b64_data:
+                        return json.dumps({"error": "Failed to capture screenshot image."}, ensure_ascii=False)
+                    with tempfile.NamedTemporaryFile(suffix=".png", prefix="sysagent_vision_", delete=False) as tf:
+                        tmp_shot = Path(tf.name)
+                    tmp_shot.write_bytes(base64.b64decode(b64_data))
+                    img_path = tmp_shot
+
+                mind = LocalMind(storage)
+                analysis = mind.run_gguf_inference(
+                    question,
+                    preferred_role="multimodal",
+                    image_paths=[str(img_path)],
+                    max_tokens=400,
+                )
+                if not analysis:
+                    return json.dumps({"error": "Local multimodal vision model unavailable or returned empty output."}, ensure_ascii=False)
+                return json.dumps(
+                    {"status": "ok", "image_path": str(img_path), "analysis": analysis},
+                    ensure_ascii=False,
+                )
+            finally:
+                if tmp_shot is not None:
+                    tmp_shot.unlink(missing_ok=True)
+
         if name == "read_journal_logs":
             lines = min(200, max(1, int(arguments.get("lines") or 40)))
             cmd = ["journalctl", "-n", str(lines), "--no-pager"]

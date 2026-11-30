@@ -177,11 +177,104 @@ def build_brain_router(srv: Any) -> APIRouter:
             for s in srv.storage.list_sessions(20):
                 if low in s["title"].lower():
                     results.append({"type": "session", "title": s["title"], "detail": s["session_id"]})
-            results.extend(srv.storage.search_knowledge(term, limit=cap))
+            try:
+                from .local_mind import LocalMind
+
+                results.extend(LocalMind(srv.storage).hybrid_search_knowledge(term, limit=cap))
+            except Exception:
+                results.extend(srv.storage.search_knowledge(term, limit=cap))
         return results[:cap]
 
     @router.get("/api/search")
     async def api_search(q: str = "", limit: int = 25) -> dict[str, Any]:
         return {"results": await asyncio.to_thread(_run_search, q.strip(), limit)}
+
+    @router.post("/api/screen/analyze")
+    async def api_screen_analyze(body: dict[str, Any] | None = None) -> dict[str, Any]:
+        import json as _json
+        from .tools import execute_tool
+
+        payload = body or {}
+        args: dict[str, Any] = {}
+        if payload.get("question"):
+            args["question"] = str(payload["question"])
+        if payload.get("image_path"):
+            args["image_path"] = str(payload["image_path"])
+        raw = await asyncio.to_thread(
+            execute_tool, "analyze_screen", args, srv.watcher, srv.storage, srv.plugins, srv.auth
+        )
+        try:
+            return _json.loads(raw) if isinstance(raw, str) else {"status": "ok", "raw": raw}
+        except Exception:
+            return {"status": "ok", "analysis": str(raw)}
+
+    @router.get("/api/macros")
+    async def api_macros_list() -> dict[str, Any]:
+        return {"macros": await asyncio.to_thread(srv.brain.cortex.list_macros)}
+
+    @router.post("/api/macros")
+    async def api_macros_save(body: dict[str, Any]) -> dict[str, Any]:
+        name = str(body.get("name") or "").strip()
+        steps = body.get("steps") or []
+        if isinstance(steps, str):
+            steps = [s.strip() for s in steps.split(";") if s.strip()]
+        description = str(body.get("description") or "").strip()
+        try:
+            macro = await asyncio.to_thread(srv.brain.cortex.save_macro, name, list(steps), description)
+            return {"status": "ok", "macro": macro}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.delete("/api/macros/{name}")
+    async def api_macros_delete(name: str) -> dict[str, Any]:
+        return {"deleted": await asyncio.to_thread(srv.brain.cortex.delete_macro, name)}
+
+    @router.post("/api/macros/synthesize")
+    async def api_macros_synthesize() -> dict[str, Any]:
+        created = await asyncio.to_thread(srv.brain.cortex.synthesize_habit_macros)
+        return {"status": "ok", "created": created, "count": len(created)}
+
+    @router.post("/api/macros/{name}/run")
+    async def api_macros_run(name: str) -> dict[str, Any]:
+        macros = await asyncio.to_thread(srv.brain.cortex.list_macros)
+        macro = next((m for m in macros if str(m.get("name") or "").lower() == name.lower()), None)
+        if macro is None:
+            raise HTTPException(status_code=404, detail=f"Macro not found: {name}")
+        results: list[dict[str, Any]] = []
+        for step in macro.get("steps") or []:
+            res = await srv.agent.run_turn(session_id=f"macro:{macro['name']}", user_message=str(step), interactive=False)
+            results.append({"step": step, "reply": str((res or {}).get("reply") or "")})
+        await asyncio.to_thread(srv.brain.cortex.increment_macro_run, macro["name"])
+        return {"status": "ok", "macro": macro["name"], "results": results}
+
+    @router.get("/api/policies")
+    async def api_policies_list() -> dict[str, Any]:
+        from .safety import list_safety_policies
+
+        return {"policies": await asyncio.to_thread(list_safety_policies, srv.storage)}
+
+    @router.post("/api/policies")
+    async def api_policies_add(body: dict[str, Any]) -> dict[str, Any]:
+        from .safety import add_safety_policy
+
+        try:
+            pol = await asyncio.to_thread(
+                add_safety_policy,
+                srv.storage,
+                str(body.get("id") or ""),
+                str(body.get("action") or ""),
+                str(body.get("command_prefix") or ""),
+                str(body.get("path_prefix") or ""),
+                str(body.get("tool_name") or ""),
+            )
+            return {"status": "ok", "policy": pol}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.delete("/api/policies/{rule_id}")
+    async def api_policies_delete(rule_id: str) -> dict[str, Any]:
+        from .safety import delete_safety_policy
+
+        return {"deleted": await asyncio.to_thread(delete_safety_policy, srv.storage, rule_id)}
 
     return router

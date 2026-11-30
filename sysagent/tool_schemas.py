@@ -244,6 +244,18 @@ TOOL_DECLARATIONS: list[dict[str, Any]] = [
     },
     {
         "type": "function",
+        "name": "analyze_screen",
+        "description": "Capture a screenshot (or inspect an image path) and analyze it locally with the multimodal vision GGUF model.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "question": {"type": "string", "description": "Optional question or focus for analyzing the screen."},
+                "image_path": {"type": "string", "description": "Optional existing image file path to analyze instead of taking a new screenshot."},
+            },
+        },
+    },
+    {
+        "type": "function",
         "name": "read_journal_logs",
         "description": "Read recent systemd journalctl logs for a unit or the system.",
         "parameters": {

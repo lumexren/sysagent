@@ -1693,6 +1693,122 @@ class LocalMind(_LocalDistillMixin, _LocalGGUFMixin):
                 return max(lex_sim, _dense_cosine(da, db))
         return lex_sim
 
+    def hybrid_search_knowledge(
+        self,
+        query: str,
+        limit: int = 15,
+        use_embeddings: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Fuse SQLite FTS5 results with dense GGUF / NeuralEngine semantic similarity."""
+        q_clean = (query or "").strip()
+        if not q_clean or self.storage is None:
+            return []
+
+        cap = max(1, min(50, int(limit)))
+        merged: dict[tuple[str, str], dict[str, Any]] = {}
+
+        fts_hits = self.storage.search_knowledge(q_clean, limit=cap)
+        for rank, row in enumerate(fts_hits):
+            key = (str(row.get("type") or "knowledge"), str(row.get("id") or row.get("title") or rank))
+            fts_score = max(0.25, 1.0 - (rank / max(1.0, float(len(fts_hits)) + 1.0)))
+            item = dict(row)
+            item["_fts_score"] = fts_score
+            merged[key] = item
+
+        candidates: list[dict[str, Any]] = []
+        try:
+            for mem in self.storage.list_memories():
+                mkey = str(mem.get("key") or "")
+                if mkey.startswith("_internal:"):
+                    continue
+                candidates.append(
+                    {
+                        "type": "memory",
+                        "id": mkey,
+                        "title": mkey,
+                        "detail": str(mem.get("value") or "")[:300],
+                    }
+                )
+        except Exception:
+            pass
+        try:
+            for les in self.storage.list_lessons(limit=40):
+                ctx = str(les.get("context") or "")
+                if ctx.startswith("_internal:"):
+                    continue
+                candidates.append(
+                    {
+                        "type": "lesson",
+                        "id": str(les.get("id") or ctx),
+                        "title": ctx,
+                        "detail": f"{les.get('insight', '')} -> {les.get('resolution', '')}"[:300],
+                    }
+                )
+        except Exception:
+            pass
+        try:
+            for cp in self.storage.list_session_checkpoints(limit=15):
+                candidates.append(
+                    {
+                        "type": "checkpoint",
+                        "id": str(cp.get("session_id") or cp.get("id") or ""),
+                        "title": str(cp.get("title") or cp.get("session_id") or "checkpoint"),
+                        "detail": str(cp.get("summary") or "")[:300],
+                    }
+                )
+        except Exception:
+            pass
+
+        q_vec = self.embed_text(q_clean) if use_embeddings else None
+        eng: Any = None
+        if q_vec is None:
+            try:
+                from .neural import NeuralEngine
+
+                eng = NeuralEngine(self.storage)
+            except Exception:
+                eng = None
+
+        for cand in candidates:
+            key = (str(cand["type"]), str(cand["id"]))
+            cand_txt = f"{cand['title']} {cand['detail']}".strip()
+            sem_score = 0.0
+            if q_vec is not None:
+                c_vec = self.embed_text(cand_txt[:300])
+                if c_vec is not None:
+                    sem_score = max(0.0, _dense_cosine(q_vec, c_vec))
+            elif eng is not None:
+                try:
+                    sem_score = max(0.0, float(eng.feature_similarity(q_clean, cand_txt)))
+                except Exception:
+                    sem_score = 0.0
+            if sem_score <= 0.0:
+                sem_score = self.semantic_similarity(q_clean, cand_txt, use_gpu_embed=False)
+
+            existing = merged.get(key)
+            if existing is None:
+                if sem_score < 0.22:
+                    continue
+                existing = dict(cand)
+                existing["_fts_score"] = 0.0
+                merged[key] = existing
+            existing["semantic_score"] = round(sem_score, 3)
+
+        ranked = sorted(
+            merged.values(),
+            key=lambda r: (
+                0.55 * float(r.get("semantic_score", 0.0) or 0.0)
+                + 0.45 * float(r.get("_fts_score", 0.0) or 0.0)
+            ),
+            reverse=True,
+        )
+        out: list[dict[str, Any]] = []
+        for row in ranked[:cap]:
+            clean_row = {k: v for k, v in row.items() if k != "_fts_score"}
+            clean_row.setdefault("semantic_score", 0.0)
+            out.append(clean_row)
+        return out
+
     def retrieve_similar_examples(
         self, query: str, top_k: int = 3, preferred_role: str | None = None
     ) -> list[dict[str, Any]]:

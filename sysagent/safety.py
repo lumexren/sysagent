@@ -31,6 +31,7 @@ SAFE_TOOLS = frozenset(
         "delete_automation",
         "read_clipboard",
         "take_screenshot",
+        "analyze_screen",
         "read_journal_logs",
         "list_audit_log",
         "undo_last_action",
@@ -280,11 +281,153 @@ class SafetyAssessment:
     risk_level: str  # "safe" | "moderate" | "high"
 
 
+def list_safety_policies(storage: Any) -> list[dict[str, Any]]:
+    """Return user-defined contextual safety policies from persistent storage."""
+    if storage is None:
+        return []
+    try:
+        import json
+
+        raw = storage.get_memory("safety_policies")
+        if raw:
+            data = json.loads(raw)
+            if isinstance(data, list):
+                return [p for p in data if isinstance(p, dict) and p.get("id")]
+    except Exception:
+        pass
+    return []
+
+
+def add_safety_policy(
+    storage: Any,
+    rule_id: str,
+    action: str,
+    command_prefix: str = "",
+    path_prefix: str = "",
+    tool_name: str = "",
+) -> dict[str, Any]:
+    """Create or update a contextual safety policy (`allow`, `ask`, or `deny`)."""
+    import json
+    from datetime import datetime
+
+    act = str(action or "").strip().lower()
+    if act not in {"allow", "ask", "deny"}:
+        raise ValueError("Policy action must be one of: allow, ask, deny")
+    rid = str(rule_id or "").strip()
+    if not rid:
+        raise ValueError("Policy id cannot be empty")
+    if not any([command_prefix.strip(), path_prefix.strip(), tool_name.strip()]):
+        raise ValueError("Policy must specify at least one matcher (command_prefix, path_prefix, or tool_name)")
+
+    policies = list_safety_policies(storage)
+    entry = {
+        "id": rid,
+        "action": act,
+        "command_prefix": command_prefix.strip(),
+        "path_prefix": path_prefix.strip(),
+        "tool_name": tool_name.strip(),
+        "updated_at": datetime.now().isoformat(timespec="seconds"),
+    }
+    policies = [p for p in policies if p.get("id") != rid]
+    policies.append(entry)
+    storage.set_memory("safety_policies", json.dumps(policies[:100], ensure_ascii=False))
+    return entry
+
+
+def delete_safety_policy(storage: Any, rule_id: str) -> bool:
+    """Remove a contextual safety policy by id."""
+    import json
+
+    if storage is None:
+        return False
+    policies = list_safety_policies(storage)
+    kept = [p for p in policies if str(p.get("id") or "") != str(rule_id or "").strip()]
+    if len(kept) == len(policies):
+        return False
+    storage.set_memory("safety_policies", json.dumps(kept, ensure_ascii=False))
+    return True
+
+
+def evaluate_safety_policies(
+    tool_name: str,
+    arguments: dict[str, Any],
+    storage: Any,
+    cwd: str | None = None,
+) -> SafetyAssessment | None:
+    """Evaluate contextual safety policies in strict priority order: deny -> ask -> allow."""
+    policies = list_safety_policies(storage)
+    if not policies:
+        return None
+
+    from pathlib import Path
+
+    cmd = str(arguments.get("command", "") or "").strip() if tool_name == "run_command" else ""
+    norm_cmd = cmd
+    if cmd:
+        try:
+            toks = shlex.split(cmd)
+        except ValueError:
+            toks = cmd.split()
+        idx = 0
+        while idx < len(toks) and Path(toks[idx]).name in ("sudo", "doas"):
+            idx += 1
+            while idx < len(toks) and toks[idx].startswith("-"):
+                idx += 1
+        norm_cmd = " ".join(toks[idx:])
+
+    candidate_paths: list[str] = []
+    if arguments.get("path"):
+        candidate_paths.append(str(Path(str(arguments["path"])).expanduser()))
+    if cwd:
+        candidate_paths.append(str(Path(str(cwd)).expanduser()))
+    if norm_cmd:
+        for tok in norm_cmd.split()[1:]:
+            if tok.startswith(("/", "~")):
+                candidate_paths.append(str(Path(tok).expanduser()))
+
+    def _matches(pol: dict[str, Any]) -> bool:
+        p_tool = str(pol.get("tool_name") or "").strip()
+        if p_tool and p_tool != tool_name:
+            return False
+        p_cmd = str(pol.get("command_prefix") or "").strip()
+        if p_cmd:
+            if tool_name != "run_command":
+                return False
+            if not (norm_cmd == p_cmd or norm_cmd.startswith(p_cmd + " ")):
+                return False
+        p_path = str(pol.get("path_prefix") or "").strip()
+        if p_path:
+            expanded_prefix = str(Path(p_path).expanduser()).rstrip("/")
+            if not any(
+                cp == expanded_prefix or cp.startswith(expanded_prefix + "/")
+                for cp in candidate_paths
+            ):
+                return False
+        return True
+
+    for action in ("deny", "ask", "allow"):
+        for pol in policies:
+            if pol.get("action") != action or not _matches(pol):
+                continue
+            rid = str(pol.get("id") or "policy")
+            if action == "deny":
+                return SafetyAssessment(True, f"Denied by safety policy `{rid}`", "high")
+            if action == "ask":
+                return SafetyAssessment(True, f"Approval required by safety policy `{rid}`", "high")
+            if action == "allow":
+                if tool_name == "run_command" and any(re.search(pat, cmd) for pat in RISKY_PATTERNS):
+                    continue
+                return SafetyAssessment(False, f"Allowed by safety policy `{rid}`", "safe")
+    return None
+
+
 def assess_tool_call(
     tool_name: str,
     arguments: dict[str, Any],
     mode: str = "smart",
     plugin_safe: bool | None = None,
+    storage: Any = None,
+    cwd: str | None = None,
 ) -> SafetyAssessment:
     """Determine whether a tool call requires user confirmation."""
     if mode == "autonomous":
@@ -292,6 +435,11 @@ def assess_tool_call(
 
     if mode == "always_ask":
         return SafetyAssessment(True, "Always-ask mode enabled", "moderate")
+
+    if storage is not None:
+        pol = evaluate_safety_policies(tool_name, arguments, storage, cwd=cwd)
+        if pol is not None:
+            return pol
 
     if plugin_safe is True:
         return SafetyAssessment(False, f"Trusted plugin tool: {tool_name}", "safe")

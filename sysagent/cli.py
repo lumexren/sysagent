@@ -1018,7 +1018,9 @@ from .cli_ops import (
     _cmd_doctor,
     _cmd_notifications,
     _cmd_plugin,
+    _cmd_policy,
     _cmd_rollback,
+    _cmd_run_macro,
     _cmd_schedule,
     _cmd_search,
     _parse_schedule_spec as _parse_schedule_spec,
@@ -1080,6 +1082,11 @@ def main() -> None:
         default=None,
         help="Run a direct quick prompt or shorthand (!explain, !translate, !fix-sel, !clip) without opening a dialog",
     )
+    quick_parser.add_argument(
+        "--screen",
+        action="store_true",
+        help="Capture and analyze the current screen locally with the multimodal GGUF model",
+    )
     fix_parser = sub.add_parser("fix", help="Analyze the last failed terminal command and suggest a fix")
     fix_parser.add_argument("--no-cache", action="store_true", help="Skip cached fix lessons and query the model")
     fix_parser.add_argument("fix_command", nargs="*", help="Optional command text when no hook error was recorded")
@@ -1133,6 +1140,19 @@ def main() -> None:
     self_parser = sub.add_parser("self", help="Self-Autopsy, Self-Canary, Self-Calibration, Self-Profiler, Eval, Drift, Breakers, Quota, Twin, Blast, DPO, and Self-Skills")
     self_parser.add_argument("self_action", nargs="?", default="status", choices=["status", "canary", "calibrate", "profile", "autopsy", "skills", "eval", "drift", "breakers", "quota", "twin", "blast", "dpo"])
     self_parser.add_argument("self_target", nargs="?", default=None, help="Optional symbol or file target for blast radius analysis")
+    run_parser = sub.add_parser("run", help="List, synthesize from habits, manage, or run workflow macros")
+    run_parser.add_argument("macro_name", nargs="?", default=None, help="Macro name to execute")
+    run_parser.add_argument("--list", action="store_true", dest="macro_list", help="List saved macros")
+    run_parser.add_argument("--synthesize", action="store_true", help="Synthesize macros from recurring habits")
+    run_parser.add_argument("--add", nargs="+", metavar="STEP", help="Save macro using macro_name and one or more prompt steps")
+    run_parser.add_argument("--delete", action="store_true", dest="macro_delete", help="Delete macro_name")
+    pol_parser = sub.add_parser("policy", help="Manage contextual safety policies (allow/ask/deny by command or path)")
+    pol_parser.add_argument("policy_action", nargs="?", default="list", choices=["list", "add", "delete"])
+    pol_parser.add_argument("policy_id", nargs="?", default=None, help="Policy rule ID")
+    pol_parser.add_argument("--action", choices=["allow", "ask", "deny"], default="allow", dest="rule_action")
+    pol_parser.add_argument("--cmd", default="", dest="command_prefix", help="Command prefix (e.g. 'git' or 'pytest')")
+    pol_parser.add_argument("--path", default="", dest="path_prefix", help="Path prefix (e.g. '~/Projects')")
+    pol_parser.add_argument("--tool", default="", dest="tool_name", help="Tool name matcher (optional)")
 
     locale_override: str | None = None
     raw_argv = sys.argv[1:]
@@ -1149,7 +1169,7 @@ def main() -> None:
             filtered_argv.append(raw_argv[i])
             i += 1
 
-    if filtered_argv and filtered_argv[0] in {"serve", "chat", "status", "digest", "brief", "doctor", "plugin", "search", "events", "name", "quick", "fix", "hook", "resume", "brain", "evolve", "prompts", "local", "neural", "login", "logout", "export", "import", "top", "rollback", "mcp", "schedule", "notifications", "cortex", "self", "-h", "--help"}:
+    if filtered_argv and filtered_argv[0] in {"serve", "chat", "status", "digest", "brief", "doctor", "plugin", "search", "events", "name", "quick", "fix", "hook", "resume", "brain", "evolve", "prompts", "local", "neural", "login", "logout", "export", "import", "top", "rollback", "mcp", "schedule", "notifications", "cortex", "self", "run", "policy", "-h", "--help"}:
         args = parser.parse_args(filtered_argv)
         if args.subcommand == "serve":
             import uvicorn
@@ -1185,6 +1205,7 @@ def main() -> None:
                     locale_override,
                     include_context=not getattr(args, "no_context", False),
                     direct_prompt=getattr(args, "prompt", None),
+                    include_screen=getattr(args, "screen", False),
                 )
             )
         elif args.subcommand == "fix":
@@ -1287,6 +1308,27 @@ def main() -> None:
             _cmd_cortex(settings.base_url, "brief", None, locale_override)
         elif args.subcommand == "self":
             _cmd_self(settings.base_url, args.self_action, locale_override, args.self_target)
+        elif args.subcommand == "run":
+            _cmd_run_macro(
+                settings.base_url,
+                args.macro_name,
+                list_only=args.macro_list,
+                synthesize=args.synthesize,
+                add_steps=args.add,
+                delete=args.macro_delete,
+                locale_override=locale_override,
+            )
+        elif args.subcommand == "policy":
+            _cmd_policy(
+                settings.base_url,
+                args.policy_action,
+                rule_id=args.policy_id,
+                action=args.rule_action,
+                command_prefix=args.command_prefix,
+                path_prefix=args.path_prefix,
+                tool_name=args.tool_name,
+                locale_override=locale_override,
+            )
         return
 
     piped_text = ""
