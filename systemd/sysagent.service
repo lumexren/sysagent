@@ -12,10 +12,11 @@ ExecStart=%h/Projects/sysagent/.venv/bin/python -m sysagent.cli serve
 Restart=on-failure
 RestartSec=5
 Environment=PYTHONUNBUFFERED=1
+Environment=SYSAGENT_EVOLVE_AUTO_PUSH=1
 StandardOutput=journal
 StandardError=journal
-MemoryHigh=4G
-MemoryMax=6G
+MemoryHigh=6G
+MemoryMax=8G
 TasksMax=256
 
 [Install]

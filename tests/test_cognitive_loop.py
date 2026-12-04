@@ -406,6 +406,104 @@ class CognitiveLoopTests(unittest.TestCase):
                 srv.brain.cortex.storage = orig_cortex_storage
                 db.close()
 
+    def test_dynamic_ctx_stale_questions_auto_push_and_wm_feed(self) -> None:
+        from sysagent.local_inference import _resolve_dynamic_ctx_size
+        from sysagent.self_learn import create_git_checkpoint
+        from sysagent.watcher import SystemWatcher
+
+        with patch.dict(os.environ, {"SYSAGENT_LOCAL_CTX": ""}):
+            vram_ok = {"available": True, "free_mb": 6000}
+            with patch("psutil.virtual_memory", return_value=SimpleNamespace(available=2.5 * (1024**3))):
+                self.assertEqual(_resolve_dynamic_ctx_size("4096", vram_info=vram_ok), "2048")
+            with patch("psutil.virtual_memory", return_value=SimpleNamespace(available=4.2 * (1024**3))):
+                self.assertEqual(_resolve_dynamic_ctx_size("4096", vram_info=vram_ok), "3072")
+            with patch("psutil.virtual_memory", return_value=SimpleNamespace(available=8.0 * (1024**3))):
+                self.assertEqual(_resolve_dynamic_ctx_size("4096", vram_info=vram_ok), "4096")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db = Storage(root / "stability.db")
+            orig_ds, orig_m, orig_w, orig_df, orig_l = (
+                lm.DATASET_DIR,
+                lm.MODELS_DIR,
+                lm.WEIGHTS_FILE,
+                lm.DISTILLED_FILE,
+                lm.LORA_TRAIN_FILE,
+            )
+            try:
+                lm.DATASET_DIR = root / "dataset"
+                lm.MODELS_DIR = root / "models"
+                lm.WEIGHTS_FILE = lm.MODELS_DIR / "local_mind_weights.json"
+                lm.DISTILLED_FILE = lm.DATASET_DIR / "distilled_turns.jsonl"
+                lm.LORA_TRAIN_FILE = lm.DATASET_DIR / "lora_chatml.txt"
+                old_id = db.create_brain_question("Old question alpha?", "ctx", "rule_a")
+                fresh_id = db.create_brain_question("Fresh question beta?", "ctx", "rule_b")
+                with db._lock, db._connect() as conn:
+                    conn.execute(
+                        "UPDATE brain_questions SET created_at = '2020-01-01T00:00:00' WHERE id = ?",
+                        (old_id,),
+                    )
+                expired_cnt = db.expire_stale_brain_questions(max_age_hours=24)
+                self.assertEqual(expired_cnt, 1)
+                self.assertEqual(db.get_brain_question(old_id)["status"], "expired")
+                self.assertEqual(db.get_brain_question(fresh_id)["status"], "pending")
+
+                # Verify SystemWatcher periodic working_memory feed
+                watcher = SystemWatcher(Settings(), storage=db)
+                watcher._last_wm_feed_ts = 0.0
+                snap = {"cpu_percent": 12.0, "ram_percent": 40.0, "disk_percent": 30.0, "max_temp_c": 45.0}
+                with (
+                    patch.object(watcher, "get_health_snapshot", return_value=snap),
+                    patch.object(watcher, "_check_focus_and_usage"),
+                    patch.dict(os.environ, {"SYSAGENT_TESTING": "1"}),
+                ):
+                    watcher._check_once()
+                wm_status = NeuralEngine(db).get_status()["working_memory"]
+                self.assertGreaterEqual(wm_status["steps"], 1)
+
+                # Verify create_git_checkpoint auto_push behavior
+                repo = root / "repo"
+                (repo / ".git").mkdir(parents=True)
+                target = repo / "mod.py"
+                target.write_text("x = 1\n", encoding="utf-8")
+
+                calls: list[list[str]] = []
+
+                def _fake_run(cmd, **_kw):
+                    calls.append(list(cmd))
+                    if cmd[:3] == ["git", "diff", "--cached"]:
+                        return SimpleNamespace(returncode=1, stdout="")
+                    if cmd[:3] == ["git", "rev-parse", "--short"]:
+                        return SimpleNamespace(returncode=0, stdout="abc1234\n")
+                    return SimpleNamespace(returncode=0, stdout="SysAgent\n")
+
+                env_clean = dict(os.environ)
+                env_clean.pop("SYSAGENT_TESTING", None)
+                with (
+                    patch.dict(os.environ, env_clean, clear=True),
+                    patch("subprocess.run", side_effect=_fake_run),
+                ):
+                    rev = create_git_checkpoint(repo, 99, target, "Optimize mod", auto_push=True)
+                self.assertEqual(rev, "abc1234")
+                self.assertTrue(any(c[:3] == ["git", "push", "origin"] for c in calls))
+
+                calls.clear()
+                with (
+                    patch.dict(os.environ, {"SYSAGENT_TESTING": "1"}),
+                    patch("subprocess.run", side_effect=_fake_run),
+                ):
+                    create_git_checkpoint(repo, 100, target, "Optimize mod 2", auto_push=True)
+                self.assertFalse(any(c[:2] == ["git", "push"] for c in calls))
+            finally:
+                lm.DATASET_DIR, lm.MODELS_DIR, lm.WEIGHTS_FILE, lm.DISTILLED_FILE, lm.LORA_TRAIN_FILE = (
+                    orig_ds,
+                    orig_m,
+                    orig_w,
+                    orig_df,
+                    orig_l,
+                )
+                db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

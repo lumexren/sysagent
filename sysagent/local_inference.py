@@ -374,16 +374,53 @@ def choose_model_with_hysteresis(
 
 def unload_idle_servers(idle_sec: float = 120.0) -> bool:
     """Terminate warm llama-server / in-process Llama if idle for > idle_sec to free RAM & GPU VRAM."""
-    if _LLAMA_SERVER_LAST_USED <= 0.0 or (time.monotonic() - _LLAMA_SERVER_LAST_USED) < idle_sec:
+    eff_idle = idle_sec
+    try:
+        import psutil
+
+        if psutil.virtual_memory().available < 3.0 * (1024**3):
+            eff_idle = min(idle_sec, max(30.0, idle_sec * 0.5))
+    except Exception:
+        pass
+    if _LLAMA_SERVER_LAST_USED <= 0.0 or (time.monotonic() - _LLAMA_SERVER_LAST_USED) < eff_idle:
         return False
     if not _INFERENCE_LOCK.acquire(blocking=False):
         return False
     try:
-        if _LLAMA_SERVER_LAST_USED <= 0.0 or (time.monotonic() - _LLAMA_SERVER_LAST_USED) < idle_sec:
+        if _LLAMA_SERVER_LAST_USED <= 0.0 or (time.monotonic() - _LLAMA_SERVER_LAST_USED) < eff_idle:
             return False
         return _release_all_warm_models()
     finally:
         _INFERENCE_LOCK.release()
+
+
+def _resolve_dynamic_ctx_size(
+    default_ctx: str = "4096",
+    vram_info: dict[str, Any] | None = None,
+) -> str:
+    """Adapt llama-server context window to available system RAM and cached GPU VRAM."""
+    env_ctx = os.environ.get("SYSAGENT_LOCAL_CTX", "").strip()
+    if env_ctx:
+        return env_ctx
+    try:
+        import psutil
+
+        avail_gb = psutil.virtual_memory().available / (1024**3)
+    except Exception:
+        avail_gb = 8.0
+    vram_free_mb: float | None = None
+    vram = vram_info if vram_info is not None else (_VRAM_CACHE[1] or None)
+    if isinstance(vram, dict) and vram.get("available") and vram.get("free_mb") is not None:
+        try:
+            vram_free_mb = float(vram["free_mb"])
+        except Exception:
+            vram_free_mb = None
+
+    if avail_gb < 3.5 or (vram_free_mb is not None and vram_free_mb < 2500.0):
+        return "2048"
+    if avail_gb < 5.0 or (vram_free_mb is not None and vram_free_mb < 4000.0):
+        return "3072"
+    return default_ctx
 
 
 def _llama_server_perf_flags() -> list[str]:
@@ -451,7 +488,7 @@ def ensure_llama_server(
             _release_aux_warm_model()
             port = _pick_server_port(8770)
             base_url = f"http://127.0.0.1:{port}"
-            ctx_size = os.environ.get("SYSAGENT_LOCAL_CTX", "4096").strip() or "4096"
+            ctx_size = _resolve_dynamic_ctx_size("4096")
             cmd = [
                 server_bin,
                 "-m",
@@ -500,7 +537,7 @@ def ensure_llama_server(
 
         port = _pick_server_port(8769)
         base_url = f"http://127.0.0.1:{port}"
-        ctx_size = os.environ.get("SYSAGENT_LOCAL_CTX", "8192").strip() or "8192"
+        ctx_size = _resolve_dynamic_ctx_size("8192")
         cmd = [
             server_bin,
             "-m",

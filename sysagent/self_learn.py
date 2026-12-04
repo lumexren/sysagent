@@ -1145,8 +1145,15 @@ def scan_coverage_gaps(pkg_dir: Path | None = None) -> dict[str, Any]:
     }
 
 
-def create_git_checkpoint(repo_dir: Path, proposal_id: int, file_path: Path, title: str) -> str | None:
-    """Ensure a local git repository exists and commit an applied Self-Evolve proposal."""
+def create_git_checkpoint(
+    repo_dir: Path,
+    proposal_id: int,
+    file_path: Path,
+    title: str,
+    companion_paths: list[Path] | None = None,
+    auto_push: bool | None = None,
+) -> str | None:
+    """Ensure a local git repository exists, commit an applied Self-Evolve proposal, and optionally push."""
     if not shutil.which("git"):
         return None
     try:
@@ -1165,6 +1172,9 @@ def create_git_checkpoint(repo_dir: Path, proposal_id: int, file_path: Path, tit
                 subprocess.run(["git", "config", "user.name", "SysAgent"], cwd=repo_dir, capture_output=True, timeout=3)
                 subprocess.run(["git", "config", "user.email", "sysagent@local"], cwd=repo_dir, capture_output=True, timeout=3)
         to_add = [str(file_path)]
+        for cp in companion_paths or []:
+            if Path(cp).is_file():
+                to_add.append(str(cp))
         tf = repo_dir / "tests" / f"test_evolve_{proposal_id}.py"
         if tf.is_file():
             to_add.append(str(tf))
@@ -1183,8 +1193,13 @@ def create_git_checkpoint(repo_dir: Path, proposal_id: int, file_path: Path, tit
         )
         if commit_res.returncode != 0:
             return None
-        if os.environ.get("SYSAGENT_EVOLVE_AUTO_PUSH", "").strip().lower() in {"1", "true", "yes"}:
-            subprocess.run(["git", "push"], cwd=repo_dir, capture_output=True, timeout=20)
+        should_push = (
+            bool(auto_push)
+            if auto_push is not None
+            else os.environ.get("SYSAGENT_EVOLVE_AUTO_PUSH", "").strip().lower() in {"1", "true", "yes"}
+        )
+        if should_push and os.environ.get("SYSAGENT_TESTING") != "1":
+            subprocess.run(["git", "push", "origin", "HEAD"], cwd=repo_dir, capture_output=True, timeout=25)
         rev = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=repo_dir, capture_output=True, text=True, timeout=5)
         return rev.stdout.strip() if rev.returncode == 0 else None
     except Exception:

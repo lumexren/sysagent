@@ -215,6 +215,7 @@ class NotificationCenter:
             "string:desktop-entry:sysagent-quick",
         ]
         if actions:
+            cmd.extend(["-t", "120000"])
             for act_key, act_label in actions:
                 cmd.extend(["-A", f"{act_key}={act_label}"])
         cmd.extend([clean_title, clean_body])
@@ -253,7 +254,7 @@ class NotificationCenter:
                             pass
                     self._record_outcome(entry, "cancelled")
                     return
-                timeout_s = 300 if actions else 5
+                timeout_s = 120 if actions else 5
                 try:
                     stdout, _ = proc.communicate(timeout=timeout_s)
                 except subprocess.TimeoutExpired:

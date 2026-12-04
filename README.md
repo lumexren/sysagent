@@ -129,6 +129,7 @@ GEMINI_API_KEY=your_api_key_here
 - `delete_automation`: Delete an automation by its numeric ID.
 - `read_clipboard`: Read the current text contents of the user's desktop clipboard.
 - `take_screenshot`: Capture a screenshot of the user's screen so you can inspect it visually.
+- `analyze_screen`: Capture a screenshot (or inspect an image path) and analyze it locally with the multimodal vision GGUF model.
 - `read_journal_logs`: Read recent systemd journalctl logs for a unit or the system.
 - `desktop_control`: Control desktop hardware and state: volume_set (0-100), volume_mute (true/false), brightness_set (0-100), wifi (on/off), bluetooth (on/off), dnd (on/off), launch_app (app command/name).
 - `list_audit_log`: List recent file edits/writes recorded for undo.

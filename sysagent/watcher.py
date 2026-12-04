@@ -74,6 +74,7 @@ class SystemWatcher:
         self._realtime_debounce: dict[int, float] = {}
         self._last_slow_check_ts: float = -1e9
         self._slow_check_interval_sec: float = 45.0
+        self._last_wm_feed_ts: float = -1e9
         from .notification import NotificationCenter
 
         self.notifier = NotificationCenter(settings, storage)
@@ -302,6 +303,16 @@ class SystemWatcher:
                 from .neural import NeuralEngine
 
                 neural_wf = NeuralEngine(self.storage).observe_world_state(snap, active_role=self.current_context)
+                now_wm = time.monotonic()
+                if (now_wm - self._last_wm_feed_ts) >= 180.0:
+                    self._last_wm_feed_ts = now_wm
+                    temp_v = snap.get("max_temp_c")
+                    temp_s = f"{float(temp_v):.0f}C" if temp_v is not None else "n/a"
+                    NeuralEngine(self.storage).perceive_stream_event(
+                        f"telemetry ctx={self.current_context} cpu={float(snap.get('cpu_percent', 0.0)):.0f}% "
+                        f"ram={float(snap.get('ram_percent', 0.0)):.0f}% temp={temp_s}",
+                        sys_state=snap,
+                    )
                 if (
                     neural_wf.get("anomaly_detected")
                     and float(neural_wf.get("anomaly_score", 0.0) or 0.0) >= 0.40

@@ -1050,7 +1050,14 @@ class SelfEvolver:
             if decision == "new_feature":
                 from .self_ops import sync_capabilities_doc
                 sync_capabilities_doc(self.agent.plugins)
-            create_git_checkpoint(PACKAGE_DIR.parent, pid, target_file, title)
+            create_git_checkpoint(
+                PACKAGE_DIR.parent,
+                pid,
+                target_file,
+                title,
+                companion_paths=[PACKAGE_DIR / c for c in companion_files],
+                auto_push=self.settings.evolve_auto_push,
+            )
             self.storage.add_brain_thought("act", 95, f"Self-evolved {target_file.name}: {title}", diff_text[:300])
             self.storage.add_lesson(
                 f"self_evolve:{target_file.name}:{decision}",

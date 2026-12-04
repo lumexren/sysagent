@@ -130,6 +130,10 @@ class Settings:
     evolve_auto_apply: bool = field(
         default_factory=lambda: os.environ.get("SYSAGENT_EVOLVE_AUTO_APPLY", "true").lower() in {"1", "true", "yes"}
     )
+    evolve_auto_push: bool = field(
+        default_factory=lambda: os.environ.get("SYSAGENT_EVOLVE_AUTO_PUSH", "1").strip().lower()
+        not in {"0", "false", "no"}
+    )
     worker_model: str = field(
         default_factory=lambda: os.environ.get("SYSAGENT_WORKER_MODEL", "gemini-3.5-flash-lite")
     )

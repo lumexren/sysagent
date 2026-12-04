@@ -803,7 +803,7 @@ class NeuralEngine:
                 queue.sort(key=lambda item: float(item.get("surprise", 0.0) or 0.0), reverse=True)
                 self.meta["curiosity_queue"] = queue[:20]
 
-        if attention_triggered or ((wm_steps + 1) % 10 == 0):
+        if wm_steps == 0 or attention_triggered or ((wm_steps + 1) % 10 == 0):
             self._save()
 
         return {

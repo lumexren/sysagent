@@ -752,3 +752,77 @@ def _cmd_policy(
         sys.exit(1)
 
 
+def _cmd_inbox(
+    base_url: str,
+    *,
+    list_only: bool = False,
+    locale_override: str | None = None,
+) -> None:
+    loc = locale_override or get_settings().locale
+    hdrs = _auth_headers()
+    try:
+        online = True
+        try:
+            r_b = ipc_get(f"{base_url}/api/brain", headers=hdrs, timeout=8)
+            r_b.raise_for_status()
+            questions = list(r_b.json().get("questions") or [])
+            r_e = ipc_get(f"{base_url}/api/evolve", headers=hdrs, timeout=8)
+            r_e.raise_for_status()
+            proposals = [p for p in (r_e.json().get("proposals") or []) if p.get("status") == "pending"]
+        except Exception:
+            online = False
+            with Storage() as st:
+                questions = st.list_brain_questions("pending")
+                proposals = [p for p in st.list_evolve_proposals() if p.get("status") == "pending"]
+
+        if list_only or not sys.stdin.isatty():
+            print(
+                json.dumps(
+                    {"pending_questions": questions, "pending_proposals": proposals},
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+            return
+
+        if not questions and not proposals:
+            print("Inbox is empty (0 pending Brain questions, 0 pending Evolve proposals).")
+            return
+
+        for q in questions:
+            qid = q.get("id")
+            print(f"\n[Brain Question #{qid}] {q.get('question')}")
+            if q.get("context"):
+                print(f"  Context: {str(q['context'])[:160]}")
+            ans = input("Answer (or [s]kip): ").strip()
+            if not ans or ans.lower() == "s":
+                continue
+            if online:
+                ipc_post(
+                    f"{base_url}/api/brain/questions/{qid}/answer",
+                    json={"answer": ans},
+                    headers=hdrs,
+                    timeout=10,
+                ).raise_for_status()
+            else:
+                with Storage() as st:
+                    st.answer_brain_question(int(qid), ans)
+            print(f"  -> Answered question #{qid}.")
+
+        for p in proposals:
+            pid = p.get("id")
+            print(f"\n[Evolve Proposal #{pid}] [{p.get('decision')}] {p.get('title')}")
+            if p.get("reason"):
+                print(f"  Reason: {str(p['reason'])[:160]}")
+            choice = input("[a]pply / [r]eject / [s]kip: ").strip().lower()
+            if choice == "a" and online:
+                ipc_post(f"{base_url}/api/evolve/{pid}/apply", headers=hdrs, timeout=30).raise_for_status()
+                print(f"  -> Applied proposal #{pid}.")
+            elif choice == "r" and online:
+                ipc_post(f"{base_url}/api/evolve/{pid}/reject", headers=hdrs, timeout=10).raise_for_status()
+                print(f"  -> Rejected proposal #{pid}.")
+    except Exception as exc:
+        print(f"{t('error_prefix', loc)}: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+

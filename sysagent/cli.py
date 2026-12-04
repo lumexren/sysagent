@@ -1016,6 +1016,7 @@ from .cli_ops import (
     _cmd_cortex,
     _cmd_digest,
     _cmd_doctor,
+    _cmd_inbox,
     _cmd_notifications,
     _cmd_plugin,
     _cmd_policy,
@@ -1153,6 +1154,8 @@ def main() -> None:
     pol_parser.add_argument("--cmd", default="", dest="command_prefix", help="Command prefix (e.g. 'git' or 'pytest')")
     pol_parser.add_argument("--path", default="", dest="path_prefix", help="Path prefix (e.g. '~/Projects')")
     pol_parser.add_argument("--tool", default="", dest="tool_name", help="Tool name matcher (optional)")
+    inbox_parser = sub.add_parser("inbox", help="Interactive inbox for pending Brain questions and Evolve proposals")
+    inbox_parser.add_argument("--list", action="store_true", help="List pending inbox items as JSON without prompting")
 
     locale_override: str | None = None
     raw_argv = sys.argv[1:]
@@ -1169,7 +1172,7 @@ def main() -> None:
             filtered_argv.append(raw_argv[i])
             i += 1
 
-    if filtered_argv and filtered_argv[0] in {"serve", "chat", "status", "digest", "brief", "doctor", "plugin", "search", "events", "name", "quick", "fix", "hook", "resume", "brain", "evolve", "prompts", "local", "neural", "login", "logout", "export", "import", "top", "rollback", "mcp", "schedule", "notifications", "cortex", "self", "run", "policy", "-h", "--help"}:
+    if filtered_argv and filtered_argv[0] in {"serve", "chat", "status", "digest", "brief", "doctor", "plugin", "search", "events", "name", "quick", "fix", "hook", "resume", "brain", "evolve", "prompts", "local", "neural", "login", "logout", "export", "import", "top", "rollback", "mcp", "schedule", "notifications", "cortex", "self", "run", "policy", "inbox", "-h", "--help"}:
         args = parser.parse_args(filtered_argv)
         if args.subcommand == "serve":
             import uvicorn
@@ -1327,6 +1330,12 @@ def main() -> None:
                 command_prefix=args.command_prefix,
                 path_prefix=args.path_prefix,
                 tool_name=args.tool_name,
+                locale_override=locale_override,
+            )
+        elif args.subcommand == "inbox":
+            _cmd_inbox(
+                settings.base_url,
+                list_only=args.list,
                 locale_override=locale_override,
             )
         return

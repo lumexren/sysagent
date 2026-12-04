@@ -390,6 +390,7 @@ class NeuralBrainCortex:
         conflicts_resolved = 0
         decayed_rules = 0
         pruned_thoughts = 0
+        expired_questions = 0
         try:
             decayed_mem = int(self.storage.decay_memories() or 0)
         except Exception:
@@ -408,6 +409,10 @@ class NeuralBrainCortex:
             pass
         try:
             pruned_thoughts = int(self.storage.prune_and_checkpoint(stale_days=21) or 0)
+        except Exception:
+            pass
+        try:
+            expired_questions = int(self.storage.expire_stale_brain_questions(max_age_hours=168) or 0)
         except Exception:
             pass
         pruned_code_mems = 0
@@ -456,6 +461,7 @@ class NeuralBrainCortex:
             "conflicts_resolved": conflicts_resolved,
             "decayed_rules": decayed_rules,
             "pruned_thoughts": pruned_thoughts,
+            "expired_questions": expired_questions,
             "pruned_codebase_memories": pruned_code_mems,
             "codebase_trained_samples": codebase_trained,
             "codebase_researched": codebase_researched,

@@ -218,6 +218,16 @@ SEED_CURRICULUM: list[dict[str, Any]] = [
         "args": {},
     },
     {
+        "user": "check system status",
+        "tool": "system_status",
+        "args": {},
+    },
+    {
+        "user": "show system health cpu ram and disk usage",
+        "tool": "system_status",
+        "args": {},
+    },
+    {
         "user": "list files in downloads directory folder",
         "tool": "list_directory",
         "args": {"path": "~/Downloads"},
