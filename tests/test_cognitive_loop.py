@@ -450,7 +450,7 @@ class CognitiveLoopTests(unittest.TestCase):
 
                 # Verify SystemWatcher periodic working_memory feed
                 watcher = SystemWatcher(Settings(), storage=db)
-                watcher._last_wm_feed_ts = 0.0
+                watcher._last_wm_feed_ts = -1e9
                 snap = {"cpu_percent": 12.0, "ram_percent": 40.0, "disk_percent": 30.0, "max_temp_c": 45.0}
                 with (
                     patch.object(watcher, "get_health_snapshot", return_value=snap),
