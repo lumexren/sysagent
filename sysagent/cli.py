@@ -12,6 +12,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 import uuid
 from pathlib import Path
 
@@ -292,27 +293,38 @@ async def _send_and_stream(
                         stop_spin = asyncio.Event()
                         spin_task = asyncio.create_task(_spinner(stop_spin))
                     elif etype == "tool_call":
-                        args_str = json.dumps(event.get("arguments", {}), ensure_ascii=False)
-                        print(f"\033[36m[{t('cli_tool', loc)}] {event['name']}({args_str})\033[0m")
+                        tool_start_ts = time.monotonic()
+                        if sys.stdout.isatty():
+                            from .shell_tui import render_tool_card
+
+                            render_tool_card(str(event.get("name") or ""), dict(event.get("arguments") or {}))
+                        else:
+                            args_str = json.dumps(event.get("arguments", {}), ensure_ascii=False)
+                            print(f"\033[36m[{t('cli_tool', loc)}] {event['name']}({args_str})\033[0m")
                         spin_label[0] = f"running {event['name']}..."
                         stop_spin = asyncio.Event()
                         spin_task = asyncio.create_task(_spinner(stop_spin))
                     elif etype == "approval_required":
-                        print(
-                            f"\n\033[33m[{t('approval_required', loc).upper()} - {event['risk_level'].upper()}]\033[0m {event['reason']}"
-                        )
-                        if event.get("preview"):
-                            print(f"\033[90m  Preview: {event['preview']}\033[0m")
                         diff_raw = str(event.get("diff") or "")
                         show_full_diff = False
-                        if diff_raw:
-                            rendered_diff, hidden_cnt = _format_colored_diff(diff_raw, max_lines=16)
-                            if rendered_diff:
-                                print(rendered_diff)
-                            if hidden_cnt > 0:
-                                print(
-                                    f"\033[90m  (... +{hidden_cnt} more lines, type 'd' to toggle full diff)\033[0m"
-                                )
+                        if sys.stdout.isatty():
+                            from .shell_tui import render_approval_panel
+
+                            render_approval_panel(event, show_full_diff=False)
+                        else:
+                            print(
+                                f"\n\033[33m[{t('approval_required', loc).upper()} - {event['risk_level'].upper()}]\033[0m {event['reason']}"
+                            )
+                            if event.get("preview"):
+                                print(f"\033[90m  Preview: {event['preview']}\033[0m")
+                            if diff_raw:
+                                rendered_diff, hidden_cnt = _format_colored_diff(diff_raw, max_lines=16)
+                                if rendered_diff:
+                                    print(rendered_diff)
+                                if hidden_cnt > 0:
+                                    print(
+                                        f"\033[90m  (... +{hidden_cnt} more lines, type 'd' to toggle full diff)\033[0m"
+                                    )
                         confirm_prompt = t("cli_confirm_diff" if diff_raw else "cli_confirm", loc)
                         _flush_stdin()
                         stop_stdin = threading.Event()
@@ -383,10 +395,21 @@ async def _send_and_stream(
                         changed_model = str(event.get("model") or "") or None
                         print(f"\033[36m  -> Active model switched to: {changed_model}\033[0m")
                     elif etype == "tool_result":
-                        status_lbl = t("cli_ok", loc) if event.get("approved") else t("cli_denied", loc)
                         summary = _format_tool_preview(event.get("result_preview"))
-                        suffix = f" ({summary})" if summary else ""
-                        print(f"\033[90m  -> {event['name']}: {status_lbl}{suffix}\033[0m")
+                        elapsed = (time.monotonic() - tool_start_ts) if "tool_start_ts" in locals() else None
+                        if sys.stdout.isatty():
+                            from .shell_tui import render_tool_result_card
+
+                            render_tool_result_card(
+                                str(event.get("name") or ""),
+                                bool(event.get("approved")),
+                                summary=summary,
+                                elapsed_s=elapsed,
+                            )
+                        else:
+                            status_lbl = t("cli_ok", loc) if event.get("approved") else t("cli_denied", loc)
+                            suffix = f" ({summary})" if summary else ""
+                            print(f"\033[90m  -> {event['name']}: {status_lbl}{suffix}\033[0m")
                         spin_label[0] = "thinking..."
                         stop_spin = asyncio.Event()
                         spin_task = asyncio.create_task(_spinner(stop_spin))
@@ -398,14 +421,26 @@ async def _send_and_stream(
                     elif etype == "assistant_message":
                         handled_final = True
                         delta_chunks.clear()
-                        print(f"\n{_format_terminal_text(str(event.get('text') or ''))}\n")
+                        msg_txt = str(event.get("text") or "")
+                        if sys.stdout.isatty():
+                            from .shell_tui import render_assistant_markdown
+
+                            render_assistant_markdown(msg_txt)
+                        else:
+                            print(f"\n{_format_terminal_text(msg_txt)}\n")
                     elif etype == "system":
                         print(f"\033[90m{event.get('message', '')}\033[0m")
                     elif etype == "error":
                         print(f"\033[31m{t('error_prefix', loc)}: {event['message']}\033[0m", file=sys.stderr)
                     elif etype == "done":
                         if delta_chunks and not handled_final and not event.get("cancelled"):
-                            print(f"\n{_format_terminal_text(''.join(delta_chunks))}\n")
+                            msg_txt = "".join(delta_chunks)
+                            if sys.stdout.isatty():
+                                from .shell_tui import render_assistant_markdown
+
+                                render_assistant_markdown(msg_txt)
+                            else:
+                                print(f"\n{_format_terminal_text(msg_txt)}\n")
                             delta_chunks.clear()
                         break
 
@@ -666,19 +701,50 @@ async def _interactive_chat(
     locale: str | None = None,
     initial_session_id: str | None = None,
 ) -> None:
+    from .shell_tui import (
+        ShellState,
+        create_shell_session,
+        render_assistant_markdown,
+        render_git_diff,
+        render_help_table,
+        render_welcome_banner,
+    )
+
     settings = get_settings()
     session_id = initial_session_id or _load_last_session_id()
     agent_lbl = settings.agent_name.lower()
     cwd = Path.cwd()
     hist_file = _setup_shell_readline(get_cwd=lambda: cwd)
     pinned_model: str | None = None
-
-    print(
-        f"\033[1;36m{settings.agent_name} Shell\033[0m "
-        f"\033[90m(session: {session_id} | /help commands, @file attach, !<cmd> bash, Ctrl+C cancel turn)\033[0m\n"
+    state = ShellState(
+        agent_name=settings.agent_name,
+        session_id=session_id,
+        cwd=cwd,
+        pinned_model=pinned_model,
     )
     try:
+        r_init = await asyncio.to_thread(ipc_get, f"{base_url}/api/status", headers=_auth_headers(), timeout=1.5)
+        if r_init.is_success:
+            st_init = r_init.json()
+            state.cortex_flow = str((st_init.get("cortex") or {}).get("mode") or "normal")
+            if st_init.get("model"):
+                state.pinned_model = str(st_init["model"])
+    except Exception:
+        pass
+
+    pt_session = create_shell_session(state, hist_file, _MODEL_ALIASES) if sys.stdin.isatty() else None
+    if sys.stdout.isatty():
+        render_welcome_banner(state)
+    else:
+        print(
+            f"\033[1;36m{settings.agent_name} Shell\033[0m "
+            f"\033[90m(session: {session_id} | /help commands, @file attach, !<cmd> bash, Ctrl+C cancel turn)\033[0m\n"
+        )
+    try:
         while True:
+            state.session_id = session_id
+            state.cwd = cwd
+            state.pinned_model = pinned_model or state.pinned_model
             model_tag = f" \001\033[33m\002[{pinned_model}]\001\033[0m\002" if pinned_model else ""
             prompt_str = (
                 f"\001\033[1;35m\002{agent_lbl}\001\033[0m\002 "
@@ -686,7 +752,11 @@ async def _interactive_chat(
                 f"\001\033[1;32m\002❯\001\033[0m\002 "
             )
             try:
-                raw_line = _read_chat_input(prompt_str)
+                if pt_session is not None:
+                    mode_tag = f"[{state.mode.upper()}] " if state.mode != "smart" else ""
+                    raw_line = (await pt_session.prompt_async(f"{mode_tag}{agent_lbl} {_short_cwd(cwd)} ❯ ")).strip()
+                else:
+                    raw_line = _read_chat_input(prompt_str)
             except EOFError:
                 print()
                 break
@@ -745,28 +815,57 @@ async def _interactive_chat(
                 parts = raw_line.split()
                 cmd = parts[0].lower()
                 if cmd == "/help":
-                    print(
-                        "Shell commands:\n"
-                        "  !<cmd>           Run a bash command directly without LLM\n"
-                        "  @<path>          Attach file snippet or folder listing to your prompt (Tab completes)\n"
-                        "  /paste [note]    Send clipboard content cleanly as one multi-line prompt (!clip)\n"
-                        "  /model [name]    Show or switch active chat model (hydrogen, argon, flash, lite)\n"
-                        "  /sessions        List recent saved chat sessions\n"
-                        "  /resume <id>     Resume an earlier session by id or prefix\n"
-                        "  /new | /reset    Start a fresh chat session (/reset clears old history)\n"
-                        "  cd <dir>         Change active working directory\n"
-                        "  /status          Show daemon & system health\n"
-                        "  /doctor          Run full system & component diagnostics\n"
-                        "  /digest          Show daily system & brain digest\n"
-                        "  /live            Show live daemon, brain thoughts & evolve activity\n"
-                        "  /undo            Revert the last turn/batch file changes\n"
-                        "  /fix             Analyze last failed terminal command\n"
-                        "  /prompts         Show prompt registry status\n"
-                        "  /local           Show local self-trained model status\n"
-                        "  /neural [act]    Neural engine status, train, or pulse <query>\n"
-                        "  /clear           Clear terminal screen\n"
-                        "  /exit            Quit shell (press Ctrl+C during a reply to cancel the turn)"
-                    )
+                    render_help_table()
+                elif cmd == "/plan":
+                    state.mode = "smart" if state.mode == "plan" else "plan"
+                    print(f"\033[33mMode switched to: {state.mode.upper()}\033[0m")
+                elif cmd == "/diff":
+                    await asyncio.to_thread(render_git_diff, cwd)
+                elif cmd == "/inbox":
+                    await asyncio.to_thread(_cmd_inbox, base_url, list_only=False, locale_override=locale)
+                elif cmd == "/brief":
+                    await asyncio.to_thread(_cmd_cortex, base_url, "brief", None, locale)
+                elif cmd == "/macros":
+                    await asyncio.to_thread(_cmd_run_macro, base_url, None, list_only=True, locale_override=locale)
+                elif cmd == "/run":
+                    if len(parts) < 2:
+                        await asyncio.to_thread(_cmd_run_macro, base_url, None, list_only=True, locale_override=locale)
+                    else:
+                        await asyncio.to_thread(_cmd_run_macro, base_url, parts[1], locale_override=locale)
+                elif cmd == "/policy":
+                    p_act = parts[1] if len(parts) > 1 else "list"
+                    p_id = parts[2] if len(parts) > 2 else None
+                    await asyncio.to_thread(_cmd_policy, base_url, p_act, rule_id=p_id, locale_override=locale)
+                elif cmd == "/screen":
+                    q_sc = " ".join(parts[1:]).strip() or "Describe what is on screen and highlight any errors."
+                    try:
+                        r_sc = await asyncio.to_thread(
+                            ipc_post, f"{base_url}/api/screen/analyze", json={"question": q_sc}, headers=_auth_headers(), timeout=45
+                        )
+                        r_sc.raise_for_status()
+                        render_assistant_markdown(str(r_sc.json().get("analysis") or r_sc.json().get("error") or ""))
+                    except Exception as exc:
+                        print(f"\033[31m{exc}\033[0m")
+                elif cmd == "/compact":
+                    try:
+                        r_msgs = await asyncio.to_thread(
+                            ipc_get, f"{base_url}/api/sessions/{session_id}/messages", headers=_auth_headers(), timeout=5
+                        )
+                        msgs = r_msgs.json().get("messages", []) if r_msgs.is_success else []
+                        tail = "\n".join(f"{m.get('role')}: {str(m.get('content') or '')[:160]}" for m in msgs[-6:])
+                        session_id = f"cli-{uuid.uuid4().hex[:8]}"
+                        _save_last_session_id(session_id)
+                        print(f"\033[90mCompacted into new session {session_id} (carried {len(msgs[-6:])} recent turns).\033[0m")
+                        if tail:
+                            await _send_and_stream(
+                                f"Continue from this compacted context (acknowledge briefly):\n{tail}",
+                                session_id,
+                                base_url,
+                                locale,
+                                model_override=pinned_model,
+                            )
+                    except Exception as exc:
+                        print(f"\033[31m{exc}\033[0m")
                 elif cmd == "/clear":
                     print("\033[2J\033[H", end="")
                 elif cmd == "/status":
@@ -971,11 +1070,16 @@ async def _interactive_chat(
             if attached:
                 print(f"\033[90m  [attached: {', '.join(attached)}]\033[0m")
             final_prompt = expanded_prompt if cwd == Path.home() else f"[cwd: {cwd}] {expanded_prompt}"
+            final_prompt = state.apply_mode_prefix(final_prompt)
+            t0_turn = time.monotonic()
             new_m = await _send_and_stream(
                 final_prompt, session_id, base_url, locale, model_override=pinned_model
             )
+            state.turns += 1
+            state.last_elapsed_s = time.monotonic() - t0_turn
             if new_m is not None:
                 pinned_model = None if new_m == "auto" else new_m
+                state.pinned_model = pinned_model
     finally:
         if sys.stdin.isatty():
             try:

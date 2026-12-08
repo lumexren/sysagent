@@ -19,6 +19,7 @@ dependencies = [
     "websockets>=13.0",
     "python-dotenv>=1.0.0",
     "rich>=13.0.0",
+    "prompt_toolkit>=3.0.48",
     "numpy>=1.26.0",
 ]
 
