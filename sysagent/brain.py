@@ -624,7 +624,11 @@ class CognitiveBrain:
         return None
 
     async def answer_question(
-        self, question_id: int, user_answer: str, learn_rule: bool = True
+        self,
+        question_id: int,
+        user_answer: str,
+        learn_rule: bool = True,
+        background: bool = False,
     ) -> dict[str, Any]:
         """Process user's answer, learn a reusable policy, and execute the instruction."""
         q = self.storage.get_brain_question(question_id)
@@ -633,11 +637,24 @@ class CognitiveBrain:
 
         self.storage.resolve_brain_question(question_id, "answered", user_answer)
 
+        ans_low = user_answer.strip().lower()
+        is_decline = ans_low in {
+            "ignore",
+            "no",
+            "deny",
+            "dismiss",
+            "cancel",
+            "skip",
+            "hayır",
+            "hayir",
+            "yoksay",
+        }
+
         learned_rule_id: int | None = None
         if learn_rule and user_answer.strip():
             pattern = q.get("suggested_rule") or q["question"][:120]
-            policy = user_answer.strip()
-            if self.agent.auth.is_configured:
+            policy = "ignore" if is_decline else user_answer.strip()
+            if not is_decline and not background and self.agent.auth.is_configured:
                 try:
                     distill_prompt = (
                         f"Question asked to user: {q['question']}\n"
@@ -645,11 +662,14 @@ class CognitiveBrain:
                         f"User's answer: {user_answer}\n"
                         'Distill a reusable rule as JSON: {"pattern": "...", "action_policy": "..."}'
                     )
-                    resp = await self.agent.auth.call_interactions(
-                        self.storage,
-                        model=self.settings.light_model,
-                        input=distill_prompt,
-                        store=False,
+                    resp = await asyncio.wait_for(
+                        self.agent.auth.call_interactions(
+                            self.storage,
+                            model=self.settings.light_model,
+                            input=distill_prompt,
+                            store=False,
+                        ),
+                        timeout=8.0,
                     )
                     rule_json = _extract_json(resp.output_text or "{}")
                     pattern = str(rule_json.get("pattern") or pattern)
@@ -665,6 +685,13 @@ class CognitiveBrain:
             self.storage.penalize_matching_brain_rule(
                 str(q.get("suggested_rule") or q["question"]), delta=-15
             )
+        if is_decline or (closed_loop is not None and closed_loop.get("status") == "declined"):
+            return {
+                "status": "answered",
+                "learned_rule_id": learned_rule_id,
+                "closed_loop": closed_loop,
+                "reply": "Preference recorded (ignored/declined).",
+            }
         if closed_loop is not None and closed_loop.get("executed"):
             reply = str(closed_loop.get("summary") or "Closed-loop remediation executed.")
             self.storage.add_brain_thought(
@@ -686,6 +713,28 @@ class CognitiveBrain:
             "Carry out the user's instruction now if an action is needed."
         )
         run_sid = f"brain-q-{question_id}"
+        if background:
+            async def _run_bg() -> None:
+                try:
+                    bg_reply = await self.agent.run_turn(run_sid, exec_prompt)
+                    self.storage.add_brain_thought(
+                        "act",
+                        90,
+                        f"Learned from user answer to #{question_id}",
+                        str(bg_reply or "")[:300],
+                    )
+                except Exception:
+                    pass
+                finally:
+                    self.agent.reset_session(run_sid)
+
+            asyncio.create_task(_run_bg())
+            return {
+                "status": "answered",
+                "learned_rule_id": learned_rule_id,
+                "queued": True,
+                "reply": "Answer recorded; action queued in background.",
+            }
         try:
             reply = await self.agent.run_turn(run_sid, exec_prompt)
         finally:

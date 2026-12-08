@@ -134,8 +134,11 @@ def build_brain_router(srv: Any) -> APIRouter:
     async def api_brain_answer(qid: int, answer_body: dict[str, Any]) -> dict[str, Any]:
         answer_text = str(answer_body.get("answer", ""))
         learn_rule = bool(answer_body.get("learn_rule", True))
+        background = bool(answer_body.get("background", False))
         try:
-            return await srv.brain.answer_question(qid, answer_text, learn_rule=learn_rule)
+            return await srv.brain.answer_question(
+                qid, answer_text, learn_rule=learn_rule, background=background
+            )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 

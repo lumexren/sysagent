@@ -787,9 +787,9 @@ def _cmd_inbox(
             if online:
                 ipc_post(
                     f"{base_url}/api/brain/answer/{qid}",
-                    json={"answer": answer_text, "learn_rule": True},
+                    json={"answer": answer_text, "learn_rule": True, "background": True},
                     headers=hdrs,
-                    timeout=10,
+                    timeout=30,
                 ).raise_for_status()
             else:
                 with Storage() as st:

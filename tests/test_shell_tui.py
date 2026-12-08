@@ -140,7 +140,10 @@ class ShellTuiTests(unittest.TestCase):
         ):
             _cmd_inbox("http://sysagent.local")
 
-        self.assertEqual(posted[0], ("http://sysagent.local/api/brain/answer/60", {"answer": "ignore", "learn_rule": True}))
+        self.assertEqual(
+            posted[0],
+            ("http://sysagent.local/api/brain/answer/60", {"answer": "ignore", "learn_rule": True, "background": True}),
+        )
         self.assertEqual(posted[1][0], "http://sysagent.local/api/brain/dismiss/61")
         self.assertEqual(posted[2][0], "http://sysagent.local/api/evolve/apply/10")
         self.assertEqual(posted[3][0], "http://sysagent.local/api/evolve/reject/11")
@@ -152,6 +155,40 @@ class ShellTuiTests(unittest.TestCase):
         ):
             _cmd_inbox("http://sysagent.local", clear_questions=True)
         self.assertEqual([u for u, _ in posted], ["http://sysagent.local/api/brain/dismiss/60", "http://sysagent.local/api/brain/dismiss/61"])
+
+    def test_brain_answer_ignore_short_circuits_and_background_queues(self) -> None:
+        import asyncio
+        from unittest.mock import AsyncMock
+        from sysagent.brain import CognitiveBrain
+        from sysagent.config import Settings
+        from sysagent.storage import Storage
+
+        with tempfile.TemporaryDirectory() as td:
+            st = Storage(Path(td) / "brain_ans.db")
+            try:
+                q_ign = st.create_brain_question("Kill leaking proc?", "ctx", "kill_leak:999")
+                q_yes = st.create_brain_question("Forge plugin?", "ctx", "forge_seq")
+                fake_agent = SimpleNamespace(
+                    auth=SimpleNamespace(is_configured=False),
+                    run_turn=AsyncMock(return_value="done"),
+                    reset_session=lambda _sid: None,
+                )
+                brain = CognitiveBrain(Settings(), SimpleNamespace(), st, fake_agent)
+
+                async def _run():
+                    r1 = await brain.answer_question(q_ign, "ignore", learn_rule=True)
+                    self.assertEqual(r1["status"], "answered")
+                    fake_agent.run_turn.assert_not_awaited()
+                    rules = st.list_brain_rules()
+                    self.assertTrue(any(r["action_policy"] == "ignore" for r in rules))
+
+                    r2 = await brain.answer_question(q_yes, "yes", learn_rule=True, background=True)
+                    self.assertTrue(r2.get("queued"))
+                    await asyncio.sleep(0)
+
+                asyncio.run(_run())
+            finally:
+                st.close()
 
 
 if __name__ == "__main__":
