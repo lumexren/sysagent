@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from rich.console import Console
 
@@ -98,6 +99,59 @@ class ShellTuiTests(unittest.TestCase):
         self.assertIn("read_file", out)
         self.assertIn("Approval Required", out)
         self.assertIn("Done", out)
+
+    def test_inbox_routes_and_interactive_actions(self) -> None:
+        from sysagent.cli_ops import _cmd_inbox
+
+        posted: list[tuple[str, dict | None]] = []
+
+        def _fake_get(url: str, **_kw):
+            if url.endswith("/api/brain"):
+                return SimpleNamespace(
+                    raise_for_status=lambda: None,
+                    json=lambda: {
+                        "questions": [
+                            {"id": 60, "question": "Leak on antigravity?", "context": "pid=2486"},
+                            {"id": 61, "question": "Noise service?", "context": "foo.service"},
+                        ]
+                    },
+                )
+            if url.endswith("/api/evolve"):
+                return SimpleNamespace(
+                    raise_for_status=lambda: None,
+                    json=lambda: {
+                        "proposals": [
+                            {"id": 10, "status": "pending", "decision": "optimize", "title": "Tune cache", "diff": "-a\n+b"},
+                            {"id": 11, "status": "pending", "decision": "refactor", "title": "Split helper"},
+                        ]
+                    },
+                )
+            raise AssertionError(f"Unexpected GET {url}")
+
+        def _fake_post(url: str, **kw):
+            posted.append((url, kw.get("json")))
+            return SimpleNamespace(raise_for_status=lambda: None, json=lambda: {"status": "ok"})
+
+        with (
+            patch("sysagent.cli_ops.ipc_get", side_effect=_fake_get),
+            patch("sysagent.cli_ops.ipc_post", side_effect=_fake_post),
+            patch("sys.stdin.isatty", return_value=True),
+            patch("builtins.input", side_effect=["i", "d", "a", "r"]),
+        ):
+            _cmd_inbox("http://sysagent.local")
+
+        self.assertEqual(posted[0], ("http://sysagent.local/api/brain/answer/60", {"answer": "ignore", "learn_rule": True}))
+        self.assertEqual(posted[1][0], "http://sysagent.local/api/brain/dismiss/61")
+        self.assertEqual(posted[2][0], "http://sysagent.local/api/evolve/apply/10")
+        self.assertEqual(posted[3][0], "http://sysagent.local/api/evolve/reject/11")
+
+        posted.clear()
+        with (
+            patch("sysagent.cli_ops.ipc_get", side_effect=_fake_get),
+            patch("sysagent.cli_ops.ipc_post", side_effect=_fake_post),
+        ):
+            _cmd_inbox("http://sysagent.local", clear_questions=True)
+        self.assertEqual([u for u, _ in posted], ["http://sysagent.local/api/brain/dismiss/60", "http://sysagent.local/api/brain/dismiss/61"])
 
 
 if __name__ == "__main__":

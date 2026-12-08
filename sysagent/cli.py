@@ -1260,6 +1260,7 @@ def main() -> None:
     pol_parser.add_argument("--tool", default="", dest="tool_name", help="Tool name matcher (optional)")
     inbox_parser = sub.add_parser("inbox", help="Interactive inbox for pending Brain questions and Evolve proposals")
     inbox_parser.add_argument("--list", action="store_true", help="List pending inbox items as JSON without prompting")
+    inbox_parser.add_argument("--clear-questions", action="store_true", help="Dismiss all pending Brain questions")
 
     locale_override: str | None = None
     raw_argv = sys.argv[1:]
@@ -1440,6 +1441,7 @@ def main() -> None:
             _cmd_inbox(
                 settings.base_url,
                 list_only=args.list,
+                clear_questions=args.clear_questions,
                 locale_override=locale_override,
             )
         return

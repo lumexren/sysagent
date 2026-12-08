@@ -756,6 +756,7 @@ def _cmd_inbox(
     base_url: str,
     *,
     list_only: bool = False,
+    clear_questions: bool = False,
     locale_override: str | None = None,
 ) -> None:
     loc = locale_override or get_settings().locale
@@ -775,6 +776,36 @@ def _cmd_inbox(
                 questions = st.list_brain_questions("pending")
                 proposals = [p for p in st.list_evolve_proposals() if p.get("status") == "pending"]
 
+        def _dismiss_question(qid: int) -> None:
+            if online:
+                ipc_post(f"{base_url}/api/brain/dismiss/{qid}", headers=hdrs, timeout=10).raise_for_status()
+            else:
+                with Storage() as st:
+                    st.resolve_brain_question(int(qid), "dismissed")
+
+        def _answer_question(qid: int, answer_text: str) -> None:
+            if online:
+                ipc_post(
+                    f"{base_url}/api/brain/answer/{qid}",
+                    json={"answer": answer_text, "learn_rule": True},
+                    headers=hdrs,
+                    timeout=10,
+                ).raise_for_status()
+            else:
+                with Storage() as st:
+                    st.resolve_brain_question(int(qid), "answered", answer_text)
+
+        if clear_questions:
+            dismissed_cnt = 0
+            for q in questions:
+                try:
+                    _dismiss_question(int(q["id"]))
+                    dismissed_cnt += 1
+                except Exception as exc:
+                    print(f"{t('error_prefix', loc)}: question #{q.get('id')}: {exc}", file=sys.stderr)
+            print(json.dumps({"dismissed_questions": dismissed_cnt}, indent=2, ensure_ascii=False))
+            return
+
         if list_only or not sys.stdin.isatty():
             print(
                 json.dumps(
@@ -785,42 +816,127 @@ def _cmd_inbox(
             )
             return
 
+        from rich.console import Console
+        from rich.panel import Panel
+        from rich.syntax import Syntax
+        from rich.text import Text
+
+        con = Console()
         if not questions and not proposals:
-            print("Inbox is empty (0 pending Brain questions, 0 pending Evolve proposals).")
+            con.print("[dim]Inbox is empty (0 pending Brain questions, 0 pending Evolve proposals).[/]")
             return
 
-        for q in questions:
-            qid = q.get("id")
-            print(f"\n[Brain Question #{qid}] {q.get('question')}")
-            if q.get("context"):
-                print(f"  Context: {str(q['context'])[:160]}")
-            ans = input("Answer (or [s]kip): ").strip()
-            if not ans or ans.lower() == "s":
-                continue
-            if online:
-                ipc_post(
-                    f"{base_url}/api/brain/questions/{qid}/answer",
-                    json={"answer": ans},
-                    headers=hdrs,
-                    timeout=10,
-                ).raise_for_status()
-            else:
-                with Storage() as st:
-                    st.answer_brain_question(int(qid), ans)
-            print(f"  -> Answered question #{qid}.")
+        con.print(
+            Panel(
+                f"[bold cyan]SysAgent Inbox[/] — [yellow]{len(questions)}[/] Brain question(s) | "
+                f"[magenta]{len(proposals)}[/] Evolve proposal(s)",
+                border_style="cyan",
+                padding=(0, 1),
+            )
+        )
 
-        for p in proposals:
-            pid = p.get("id")
-            print(f"\n[Evolve Proposal #{pid}] [{p.get('decision')}] {p.get('title')}")
-            if p.get("reason"):
-                print(f"  Reason: {str(p['reason'])[:160]}")
-            choice = input("[a]pply / [r]eject / [s]kip: ").strip().lower()
-            if choice == "a" and online:
-                ipc_post(f"{base_url}/api/evolve/{pid}/apply", headers=hdrs, timeout=30).raise_for_status()
-                print(f"  -> Applied proposal #{pid}.")
-            elif choice == "r" and online:
-                ipc_post(f"{base_url}/api/evolve/{pid}/reject", headers=hdrs, timeout=10).raise_for_status()
-                print(f"  -> Rejected proposal #{pid}.")
+        counts = {"answered": 0, "dismissed": 0, "applied": 0, "rejected": 0, "skipped": 0}
+        quit_early = False
+
+        for idx, q in enumerate(questions, 1):
+            qid = int(q["id"])
+            body = Text()
+            body.append(str(q.get("question") or ""), style="bold white")
+            if q.get("context"):
+                body.append(f"\nContext: {str(q['context'])[:260]}", style="dim")
+            if q.get("suggested_rule"):
+                body.append(f"\nSuggested rule: {q['suggested_rule']}", style="cyan")
+            if q.get("created_at"):
+                body.append(f"\nCreated: {q['created_at']}", style="dim")
+            con.print(Panel(body, title=f"Brain Question #{qid} ({idx}/{len(questions)})", border_style="yellow"))
+
+            raw_ans = input(
+                "[y]es / [n]o / [i]gnore+learn / [d]ismiss / [da] dismiss all / [s]kip / [q]uit or answer: "
+            ).strip()
+            low = raw_ans.lower()
+            if low == "q":
+                quit_early = True
+                break
+            if not raw_ans or low == "s":
+                counts["skipped"] += 1
+                continue
+            try:
+                if low == "da":
+                    for rem in questions[idx - 1 :]:
+                        _dismiss_question(int(rem["id"]))
+                        counts["dismissed"] += 1
+                    con.print(f"[dim]  -> Dismissed {len(questions) - idx + 1} remaining question(s).[/]")
+                    break
+                if low == "d":
+                    _dismiss_question(qid)
+                    counts["dismissed"] += 1
+                    con.print(f"[dim]  -> Dismissed question #{qid}.[/]")
+                    continue
+                mapped = {"i": "ignore", "y": "yes", "n": "no"}.get(low, raw_ans)
+                _answer_question(qid, mapped)
+                counts["answered"] += 1
+                con.print(f"[green]  -> Answered question #{qid} ({mapped}).[/]")
+            except Exception as exc:
+                con.print(f"[red]  -> Failed question #{qid}: {exc}[/]")
+
+        if not quit_early:
+            for idx, p in enumerate(proposals, 1):
+                pid = int(p["id"])
+                pbody = Text()
+                pbody.append(f"[{p.get('category') or p.get('decision')}] ", style="bold magenta")
+                pbody.append(str(p.get("title") or ""), style="bold white")
+                if p.get("file_path"):
+                    pbody.append(f"\nFile: {p['file_path']}", style="cyan")
+                if p.get("reason"):
+                    pbody.append(f"\nReason: {str(p['reason'])[:240]}", style="dim")
+                con.print(Panel(pbody, title=f"Evolve Proposal #{pid} ({idx}/{len(proposals)})", border_style="magenta"))
+
+                diff_txt = str(p.get("diff") or "").strip()
+                if diff_txt:
+                    d_lines = diff_txt.splitlines()
+                    preview_diff = "\n".join(d_lines[:12])
+                    con.print(Syntax(preview_diff, "diff", theme="monokai", line_numbers=False))
+                    if len(d_lines) > 12:
+                        con.print(f"[dim]  (... +{len(d_lines) - 12} more diff lines, press [v] to view full)[/]")
+
+                while True:
+                    choice = input("[a]pply / [r]eject / [v]iew diff / [s]kip / [q]uit: ").strip().lower()
+                    if choice == "v":
+                        if diff_txt:
+                            con.print(Syntax(diff_txt, "diff", theme="monokai", line_numbers=False))
+                        else:
+                            con.print("[dim]No diff available.[/]")
+                        continue
+                    break
+
+                if choice == "q":
+                    break
+                if choice not in {"a", "r"}:
+                    counts["skipped"] += 1
+                    continue
+                try:
+                    if choice == "a":
+                        if online:
+                            ipc_post(f"{base_url}/api/evolve/apply/{pid}", headers=hdrs, timeout=30).raise_for_status()
+                        else:
+                            raise RuntimeError("Applying proposals requires running daemon.")
+                        counts["applied"] += 1
+                        con.print(f"[green]  -> Applied proposal #{pid}.[/]")
+                    elif choice == "r":
+                        if online:
+                            ipc_post(f"{base_url}/api/evolve/reject/{pid}", headers=hdrs, timeout=10).raise_for_status()
+                        else:
+                            with Storage() as st:
+                                st.update_evolve_status(pid, "rejected")
+                        counts["rejected"] += 1
+                        con.print(f"[yellow]  -> Rejected proposal #{pid}.[/]")
+                except Exception as exc:
+                    con.print(f"[red]  -> Failed proposal #{pid}: {exc}[/]")
+
+        con.print(
+            f"\n[bold]Inbox summary:[/] answered={counts['answered']} dismissed={counts['dismissed']} "
+            f"applied={counts['applied']} rejected={counts['rejected']} skipped={counts['skipped']}"
+        )
     except Exception as exc:
         print(f"{t('error_prefix', loc)}: {exc}", file=sys.stderr)
         sys.exit(1)
